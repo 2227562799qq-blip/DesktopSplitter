@@ -24,9 +24,12 @@ class extension — no vendor driver APIs are used anywhere.
 The physical monitor keeps its normal desktop, but the compositor covers it
 entirely and the cursor is confined to the virtual monitors' area of the
 virtual desktop, so the user only ever sees and interacts with the virtual
-monitors. Input needs no forwarding: the OS cursor genuinely lives on the
-virtual monitors; the compositor renders the cursor image supplied by the
-duplication API at its true position.
+monitors. The OS mouse cursor lives on the virtual monitors, and the
+compositor draws the cursor image supplied by desktop capture. In window
+mode it also maps one local touch contact at a time to a mouse click or
+drag on the matching virtual monitor. This uses the same physical segment
+rectangles as rendering and the current Windows desktop bounds of each
+virtual monitor.
 
 ## Components
 

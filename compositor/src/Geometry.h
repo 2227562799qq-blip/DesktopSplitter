@@ -29,6 +29,38 @@ inline bool RectContains(const RECT& r, POINT p) {
     return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
 }
 
+struct TouchRegion {
+    RECT physical;
+    RECT desktop;
+};
+
+// Both rectangles use desktop pixel coordinates, including negative origins.
+// Map the first and last physical pixels to the first and last target pixels.
+inline bool MapSplitTouch(const std::vector<TouchRegion>& regions, POINT input, POINT& output) {
+    for (const TouchRegion& region : regions) {
+        if (!RectContains(region.physical, input) || RectIsEmpty(region.desktop)) continue;
+        const auto mapAxis = [](LONG value, LONG start, LONG end, LONG targetStart, LONG targetEnd) {
+            const auto span = static_cast<long long>(end) - start - 1;
+            const auto offset = static_cast<long long>(value) - start;
+            const auto targetSpan = static_cast<long long>(targetEnd) - targetStart - 1;
+            return span > 0 ? static_cast<LONG>(targetStart + offset * targetSpan / span)
+                            : targetStart;
+        };
+        output.x = mapAxis(input.x, region.physical.left, region.physical.right,
+                           region.desktop.left, region.desktop.right);
+        output.y = mapAxis(input.y, region.physical.top, region.physical.bottom,
+                           region.desktop.top, region.desktop.bottom);
+        return true;
+    }
+    return false;
+}
+
+// Aim for the center of a desktop pixel in SendInput's normalized axis.
+inline LONG NormalizeMouseAxis(LONG point, LONG desktopOrigin, LONG desktopExtent) {
+    const auto offset = static_cast<long long>(point) - desktopOrigin;
+    return static_cast<LONG>((2 * offset + 1) * 65536 / (2LL * desktopExtent));
+}
+
 inline long long RectArea(const RECT& r) {
     if (RectIsEmpty(r)) return 0;
     return static_cast<long long>(r.right - r.left) *

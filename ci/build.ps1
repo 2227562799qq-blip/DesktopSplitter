@@ -143,6 +143,15 @@ $failAt = $null
 Section 'BUILD compositor'
 if (-not $failAt) { if ((Invoke-Logged 'compositor' $msbuild @('compositor\dscomp.vcxproj','/p:Configuration=Release','/p:Platform=x64','/v:m','/nologo')) -ne 0) { $failAt = 'compositor' } }
 
+Section 'TEST compositor geometry'
+if (-not $failAt) {
+    if ((Invoke-Logged 'geometry-build' $msbuild @('compositor\tests\GeometryProbe.vcxproj','/p:Configuration=Release','/p:Platform=x64','/v:m','/nologo')) -ne 0) {
+        $failAt = 'geometry-build'
+    } elseif ((Invoke-Logged 'geometry-test' (Join-Path $PWD 'compositor\build\x64\Release\GeometryProbe.exe') @()) -ne 0) {
+        $failAt = 'geometry-test'
+    }
+}
+
 Section 'BUILD devcreate'
 if (-not $failAt) { if ((Invoke-Logged 'devcreate' $msbuild @('installer\devcreate\devcreate.vcxproj','/p:Configuration=Release','/p:Platform=x64','/v:m','/nologo')) -ne 0) { $failAt = 'devcreate' } }
 

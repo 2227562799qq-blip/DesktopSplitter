@@ -311,6 +311,43 @@ void TestRectBasics() {
     CheckBool(PointOnAnyRect(mons, P(150, 150)), false, L"point in the void");
 }
 
+void TestSplitTouch() {
+    ::wprintf(L"\nphysical touch to split desktop\n");
+    POINT mapped = {};
+    const std::vector<TouchRegion> portrait = {
+        { R(-1080, 0, 0, 960), R(0, 0, 1080, 960) },
+        { R(-1080, 960, 0, 1920), R(0, 960, 1080, 1920) },
+    };
+    CheckBool(MapSplitTouch(portrait, P(-1000, 200), mapped), true, L"portrait upper touch");
+    CheckPoint(mapped, P(80, 200), L"portrait upper destination");
+    CheckBool(MapSplitTouch(portrait, P(-500, 960), mapped), true, L"portrait seam selects lower segment");
+    CheckPoint(mapped, P(580, 960), L"portrait lower starts at its desktop origin");
+    CheckBool(MapSplitTouch(portrait, P(-1, 1919), mapped), true, L"portrait final pixel");
+    CheckPoint(mapped, P(1079, 1919), L"portrait final target pixel");
+    CheckBool(MapSplitTouch(portrait, P(0, 1400), mapped), false, L"direct virtual input is outside source");
+
+    const std::vector<TouchRegion> landscape = {
+        { R(200, -300, 1200, 300), R(-3000, -900, -2200, -450) },
+        { R(1300, -300, 2200, 300), R(0, 0, 1920, 1080) },
+    };
+    CheckBool(MapSplitTouch(landscape, P(699, -1), mapped), true, L"smaller target at a negative origin");
+    CheckPoint(mapped, P(-2601, -676), L"independent width and height scaling");
+    CheckBool(MapSplitTouch(landscape, P(1200, -1), mapped), false, L"blank space between regions");
+    CheckBool(MapSplitTouch(landscape, P(1300, -300), mapped), true, L"landscape second segment starts");
+    CheckPoint(mapped, P(0, 0), L"landscape second segment first pixel");
+    CheckBool(MapSplitTouch(landscape, P(2199, 299), mapped), true, L"landscape last source pixel");
+    CheckPoint(mapped, P(1919, 1079), L"landscape last target pixel");
+
+    const LONG origin = -1080;
+    const LONG extent = 2160;
+    const auto landsAt = [&](LONG pixel) {
+        const auto units = NormalizeMouseAxis(pixel, origin, extent);
+        return origin + static_cast<LONG>(static_cast<long long>(units) * extent / 65536);
+    };
+    CheckBool(landsAt(-1080) == -1080 && landsAt(0) == 0 && landsAt(1079) == 1079,
+              true, L"mouse injection addresses the desktop pixel at both edges and at zero");
+}
+
 } // namespace
 
 int wmain() {
@@ -318,6 +355,7 @@ int wmain() {
     ::wprintf(L"=====================\n");
 
     TestRectBasics();
+    TestSplitTouch();
     TestEdgeSlideCardinal();
     TestEdgeSlideCorners();
     TestEdgeSlidePreservesFreeAxis();

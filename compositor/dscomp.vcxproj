@@ -100,6 +100,7 @@
     <ClCompile Include="src\Renderer.cpp" />
     <ClCompile Include="src\SessionWatcher.cpp" />
     <ClCompile Include="src\SpecializedPresenter.cpp" />
+    <ClCompile Include="src\TouchForwarder.cpp" />
     <ClCompile Include="src\WindowPresenter.cpp" />
     <ClCompile Include="src\WindowRescuer.cpp" />
   </ItemGroup>
@@ -117,6 +118,7 @@
     <ClInclude Include="src\Renderer.h" />
     <ClInclude Include="src\SessionWatcher.h" />
     <ClInclude Include="src\SpecializedPresenter.h" />
+    <ClInclude Include="src\TouchForwarder.h" />
     <ClInclude Include="src\WindowPresenter.h" />
     <ClInclude Include="src\SegmentShared.h" />
     <ClInclude Include="src\WindowRescuer.h" />

@@ -16,6 +16,7 @@
 #include "Renderer.h"
 #include "Capture.h"
 #include "CursorConfine.h"
+#include "TouchForwarder.h"
 #include "WindowRescuer.h"
 #include "SessionWatcher.h"
 #include "SegmentShared.h"
@@ -76,6 +77,7 @@ struct App {
     std::vector<SegmentShared>                   segments;
     std::vector<std::unique_ptr<SegmentCapture>> captures;
     CursorConfiner                               confiner;
+    TouchForwarder                               touch;
     SessionWatcher                               session;
     bool                                         specialized = false;
     bool                                         windowReady = false;
@@ -126,6 +128,7 @@ void OnDisplayChange(App& app) {
     // Making a virtual monitor primary re-bases virtual-desktop coordinates, so
     // every cached rect (including negative-coordinate ones) has to be redone.
     if (app.windowReady && app.opt.confine) app.confiner.Refresh();
+    if (app.windowReady) app.touch.Configure(app.config, r);
     if (app.windowReady && app.opt.rescue) app.rescuer.OnDisplayChange();
 }
 
@@ -137,12 +140,14 @@ void OnSuspendStateChanged(void* context, bool suspended, SuspendReason why) {
     if (!app || !app->hwnd) return;
 
     if (suspended) {
+        app->touch.Cancel();
         if (app->opt.confine) app->confiner.Release();
         if (!app->specialized) ::ShowWindow(app->hwnd, SW_HIDE);
         DS_LOG(L"suspend: compositor hidden, cursor clip released (%s)",
                SuspendReasonName(why));
     } else if (app->windowReady) {
         ApplyWindowPlacement(*app);
+        app->touch.Configure(app->config, app->physicalRect);
         ::ShowWindow(app->hwnd, SW_SHOWNOACTIVATE);
         if (app->opt.confine) {
             app->confiner.Configure(app->config.physicalDevice);
@@ -165,6 +170,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
+
+    case WM_POINTERACTIVATE:
+        return PA_NOACTIVATE;
+
+    case WM_POINTERDOWN:
+    case WM_POINTERUPDATE:
+    case WM_POINTERUP:
+    case WM_POINTERCAPTURECHANGED:
+        if (app && app->windowReady && !app->session.IsSuspended() &&
+            app->touch.OnPointer(msg, GET_POINTERID_WPARAM(wParam))) return 0;
+        break;
+
+    case WM_CANCELMODE:
+        if (app) app->touch.Cancel();
+        break;
 
     case WM_SETCURSOR:
         ::SetCursor(nullptr);   // the composited cursor is drawn by the renderer
@@ -204,6 +224,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_DESTROY:
+        if (app) app->touch.Cancel();
         ::PostQuitMessage(0);
         return 0;
 
