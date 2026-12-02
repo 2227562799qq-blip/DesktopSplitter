@@ -1,5 +1,5 @@
 using System.Runtime.InteropServices;
-using DesktopSplitter.Models;
+using MonitorInfo = DesktopSplitter.Models.MonitorInfo;
 using static DesktopSplitter.Interop.NativeMethods;
 
 namespace DesktopSplitter.Interop;
