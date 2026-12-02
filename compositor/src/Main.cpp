@@ -34,6 +34,9 @@ constexpr wchar_t kWindowClass[] = L"DeskSplitCompositorWindow";
 constexpr wchar_t kWindowTitle[] = L"DesktopSplitter Compositor";
 constexpr UINT_PTR kTimerId = 1;
 constexpr UINT     kTimerPeriodMs = 2000;
+constexpr UINT_PTR kLayoutTimerId = 2;
+constexpr UINT kLayoutSettleMs = 400;
+constexpr UINT kRestorePrimaryWaitMs = 4000;
 
 struct Options {
     bool         verbose = false;
@@ -81,6 +84,10 @@ struct App {
     SessionWatcher                               session;
     bool                                         specialized = false;
     bool                                         windowReady = false;
+    uint32_t                                     windowGeneration = 1;
+    ULONGLONG                                    layoutReadyAt = 0;
+    ULONGLONG                                    waitForPrimaryUntil = 0;
+    std::wstring                                 activePrimaryDevice;
     WindowRescuer                                rescuer;
 
     HANDLE      stopEvent = nullptr;      // DESKSPLIT_COMPOSITOR_STOP_EVENT
@@ -111,25 +118,76 @@ void ApplyWindowPlacement(App& app) {
                    SWP_NOACTIVATE);
 }
 
-void OnDisplayChange(App& app) {
-    RECT r = {};
-    if (FindMonitorRect(app.config.physicalDevice, r)) {
-        app.physicalRect = r;
-        if (!app.specialized) ApplyWindowPlacement(app);
-        const UINT w = static_cast<UINT>(r.right - r.left);
-        const UINT h = static_cast<UINT>(r.bottom - r.top);
-        app.renderer.RequestResize(w, h);
-        DS_LOG(L"display change: physical monitor is now (%ld,%ld)-(%ld,%ld)",
-               r.left, r.top, r.right, r.bottom);
-    } else {
-        DS_WARN(L"display change: physical device '%s' is gone",
-                app.config.physicalDevice.c_str());
+void HideForLayoutChange(App& app) {
+    app.renderer.SetWindowGeneration(0);
+    ++app.windowGeneration;
+    app.windowReady = false;
+    app.touch.Cancel();
+    app.confiner.Release();
+    ::ShowWindow(app.hwnd, SW_HIDE);
+}
+
+void ResumeWhenLayoutReady(App& app) {
+    const ULONGLONG now = ::GetTickCount64();
+    if (app.session.IsSuspended() || app.layoutReadyAt == 0 || now < app.layoutReadyAt) return;
+
+    std::vector<MonitorEntry> monitors;
+    EnumerateMonitors(monitors);
+    RECT panel = {};
+    std::wstring primary;
+    for (const MonitorEntry& monitor : monitors) {
+        if (monitor.primary) primary = monitor.device;
+        if (::_wcsicmp(monitor.device.c_str(), app.config.physicalDevice.c_str()) == 0)
+            panel = monitor.rect;
     }
-    // Making a virtual monitor primary re-bases virtual-desktop coordinates, so
-    // every cached rect (including negative-coordinate ones) has to be redone.
-    if (app.windowReady && app.opt.confine) app.confiner.Refresh();
-    if (app.windowReady) app.touch.Configure(app.config, r);
-    if (app.windowReady && app.opt.rescue) app.rescuer.OnDisplayChange();
+    if (RectIsEmpty(panel)) return;
+    if (!app.activePrimaryDevice.empty() && ::_wcsicmp(primary.c_str(), app.activePrimaryDevice.c_str()) != 0) {
+        if (now < app.waitForPrimaryUntil) return;
+        if (app.waitForPrimaryUntil)
+            DS_WARN(L"resume: previous primary '%s' did not return; using current layout",
+                    app.activePrimaryDevice.c_str());
+    }
+
+    ::KillTimer(app.hwnd, kLayoutTimerId);
+    app.layoutReadyAt = 0;
+    app.waitForPrimaryUntil = 0;
+    app.activePrimaryDevice = primary;
+    app.physicalRect = panel;
+    ApplyWindowPlacement(app);
+    app.renderer.RequestResize(static_cast<UINT>(panel.right - panel.left),
+                               static_cast<UINT>(panel.bottom - panel.top));
+    for (SegmentShared& segment : app.segments)
+        segment.captureGenerationRequested.store(app.windowGeneration, std::memory_order_release);
+    app.renderer.SetWindowGeneration(app.windowGeneration);
+    DS_LOG(L"layout settled, waiting for fresh frames on generation %u", app.windowGeneration);
+}
+
+void ScheduleLayoutRecovery(App& app) {
+    HideForLayoutChange(app);
+    app.layoutReadyAt = ::GetTickCount64() + kLayoutSettleMs;
+    if (!::SetTimer(app.hwnd, kLayoutTimerId, kLayoutSettleMs, nullptr)) {
+        app.layoutReadyAt = ::GetTickCount64();
+        app.waitForPrimaryUntil = 0;
+        ResumeWhenLayoutReady(app);
+    }
+}
+
+void ShowCompositor(App& app) {
+    app.windowReady = true;
+    const bool touchMapped = app.touch.Configure(app.config, app.physicalRect);
+    ::ShowWindow(app.hwnd, SW_SHOWNOACTIVATE);
+    if (!app.windowReady) return;
+    if (app.opt.confine) {
+        // The mouse hook still excludes the covered desktop. A touchscreen
+        // must be able to deliver its absolute contact to the panel's window.
+        app.confiner.Configure(app.config.physicalDevice, !touchMapped);
+        app.confiner.InstallHook();
+    }
+    if (app.opt.rescue) {
+        app.rescuer.Start(app.config.physicalDevice, app.config.segments[0].virtualDevice);
+        app.rescuer.OnDisplayChange();
+    }
+    DS_LOG(L"compositor shown with fresh frames for generation %u", app.windowGeneration);
 }
 
 // Hide the compositor so the physical monitor shows whatever Windows is
@@ -137,23 +195,18 @@ void OnDisplayChange(App& app) {
 // dialog. Reverse both on resume.
 void OnSuspendStateChanged(void* context, bool suspended, SuspendReason why) {
     App* app = static_cast<App*>(context);
-    if (!app || !app->hwnd) return;
+    if (!app || !app->hwnd || app->specialized) return;
 
     if (suspended) {
-        app->touch.Cancel();
-        if (app->opt.confine) app->confiner.Release();
-        if (!app->specialized) ::ShowWindow(app->hwnd, SW_HIDE);
+        ::KillTimer(app->hwnd, kLayoutTimerId);
+        app->layoutReadyAt = 0;
+        app->waitForPrimaryUntil = 0;
+        HideForLayoutChange(*app);
         DS_LOG(L"suspend: compositor hidden, cursor clip released (%s)",
                SuspendReasonName(why));
-    } else if (app->windowReady) {
-        ApplyWindowPlacement(*app);
-        app->touch.Configure(app->config, app->physicalRect);
-        ::ShowWindow(app->hwnd, SW_SHOWNOACTIVATE);
-        if (app->opt.confine) {
-            app->confiner.Configure(app->config.physicalDevice);
-            app->confiner.InstallHook();
-        }
-        DS_LOG(L"resume: compositor shown, cursor confinement re-armed");
+    } else {
+        app->waitForPrimaryUntil = ::GetTickCount64() + kRestorePrimaryWaitMs;
+        ScheduleLayoutRecovery(*app);
     }
 }
 
@@ -194,19 +247,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 1;
 
     case WM_DISPLAYCHANGE:
-        if (app) OnDisplayChange(*app);
+        if (app && app->hwnd && !app->specialized && !app->session.IsSuspended())
+            ScheduleLayoutRecovery(*app);
         return 0;
 
     case kCompositorReadyMessage:
-        if (!app || app->windowReady) return 0;
-        app->windowReady = true;
-        DS_LOG(L"all segments drawn; the compositor window is ready");
-        if (!app->session.IsSuspended()) OnSuspendStateChanged(app, false, SuspendReason::None);
-        if (app->opt.rescue) app->rescuer.Start(app->config.physicalDevice,
-                                               app->config.segments[0].virtualDevice);
+        if (app && !app->windowReady && !app->session.IsSuspended() && wParam == app->windowGeneration)
+            ShowCompositor(*app);
         return 0;
 
     case WM_TIMER:
+        if (wParam == kLayoutTimerId && app) {
+            ResumeWhenLayoutReady(*app);
+            return 0;
+        }
         if (wParam == kTimerId && app) {
             // Backstop for EVENT_SYSTEM_DESKTOPSWITCH, which is not fully
             // reliable; this catches anything the hook missed.
@@ -453,6 +507,13 @@ int Run(HINSTANCE hinst, const Options& opt) {
 
     app.renderer.SetTestPattern(opt.testPattern);
     app.specialized = specializedActive;
+    if (!specializedActive) {
+        std::vector<MonitorEntry> monitors;
+        EnumerateMonitors(monitors);
+        for (const MonitorEntry& monitor : monitors) {
+            if (monitor.primary) app.activePrimaryDevice = monitor.device;
+        }
+    }
     app.session.Start(app.hwnd, OnSuspendStateChanged, &app);
 
     ::SetTimer(app.hwnd, kTimerId, kTimerPeriodMs, nullptr);

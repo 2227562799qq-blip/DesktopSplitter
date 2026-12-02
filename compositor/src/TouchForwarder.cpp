@@ -6,11 +6,11 @@
 
 namespace ds {
 
-void TouchForwarder::Configure(const AppConfig& config, const RECT& physical) {
+bool TouchForwarder::Configure(const AppConfig& config, const RECT& physical) {
     Cancel();
     m_regions.clear();
     m_physical = physical;
-    if (RectIsEmpty(physical)) return;
+    if (RectIsEmpty(physical)) return false;
 
     std::vector<MonitorEntry> monitors;
     EnumerateMonitors(monitors);
@@ -33,17 +33,20 @@ void TouchForwarder::Configure(const AppConfig& config, const RECT& physical) {
     // An external USB digitizer can follow the Windows primary monitor if
     // Windows cannot associate it with its HDMI display.
     UINT32 count = 0;
-    if (!::GetPointerDevices(&count, nullptr) || count == 0) return;
+    if (!::GetPointerDevices(&count, nullptr) || count == 0) return false;
     std::vector<POINTER_DEVICE_INFO> devices(count);
-    if (!::GetPointerDevices(&count, devices.data())) return;
+    if (!::GetPointerDevices(&count, devices.data())) return false;
     const HMONITOR covered = ::MonitorFromRect(&physical, MONITOR_DEFAULTTONULL);
+    bool touchOnCoveredDisplay = false;
     for (UINT32 i = 0; i < count; ++i) {
         const auto& device = devices[i];
         if (device.pointerDeviceType != POINTER_DEVICE_TYPE_TOUCH) continue;
+        const bool matches = covered && device.monitor == covered;
+        touchOnCoveredDisplay |= matches;
         DS_LOG(L"touch device '%s': Windows monitor association %s",
-               device.productString, covered && device.monitor == covered
-                                         ? L"matches covered display" : L"does not match covered display");
+               device.productString, matches ? L"matches covered display" : L"does not match covered display");
     }
+    return touchOnCoveredDisplay && !m_regions.empty();
 }
 
 bool TouchForwarder::OnPointer(UINT message, UINT32 id) {

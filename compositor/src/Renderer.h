@@ -49,6 +49,9 @@ public:
 
     // Called from the window thread when the physical monitor rect changes.
     void RequestResize(UINT width, UINT height);
+    void SetWindowGeneration(uint32_t generation) {
+        m_windowGeneration.store(generation, std::memory_order_release);
+    }
 
     GpuContext* Gpu() { return &m_gpu; }
 
@@ -86,7 +89,7 @@ private:
     bool CreatePipeline();
     bool RenderFrame();
     bool DrawQuad(ID3D11ShaderResourceView* srv, float px, float py, float pw, float ph);
-    bool WindowReadyToPresent(bool completeFrame);
+    bool WindowReadyToPresent(bool completeFrame, uint32_t generation);
     void ThreadMain();
     void PaceFrame();
 
@@ -125,7 +128,9 @@ private:
 
     HANDLE m_contentLiveEvent = nullptr;
     uint64_t m_lastSignalledCapture = 0;
-    bool m_windowReadyPosted = false;
+    std::atomic<uint32_t> m_windowGeneration{1};
+    uint32_t m_windowReadyPosted = 0;
+    uint32_t m_lastPresentedGeneration = 0;
     HRESULT m_lastPresentResult = S_OK;
 };
 

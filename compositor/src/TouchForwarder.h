@@ -9,7 +9,7 @@ namespace ds {
 // supports taps, drags and holds on the captured desktop.
 class TouchForwarder {
 public:
-    void Configure(const AppConfig& config, const RECT& physical);
+    bool Configure(const AppConfig& config, const RECT& physical);
     bool OnPointer(UINT message, UINT32 id);
     void Cancel();
 

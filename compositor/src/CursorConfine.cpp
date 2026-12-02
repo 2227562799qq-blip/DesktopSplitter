@@ -3,6 +3,7 @@
 #include "Geometry.h"
 #include "Log.h"
 
+#include <algorithm>
 #include <atomic>
 
 namespace ds {
@@ -107,8 +108,9 @@ CursorConfiner::~CursorConfiner() {
     Release();
 }
 
-bool CursorConfiner::Configure(const std::wstring& physicalDevice) {
+bool CursorConfiner::Configure(const std::wstring& physicalDevice, bool allowClip) {
     m_physicalDevice = physicalDevice;
+    m_allowClip = allowClip;
     m_configured = true;
     Refresh();
     return true;
@@ -128,6 +130,7 @@ void CursorConfiner::Refresh() {
     allowed.reserve(all.size());
 
     for (const MonitorEntry& e : all) {
+        if (RectIsEmpty(e.rect)) continue;
         allRects.push_back(e.rect);
         if (::_wcsicmp(e.device.c_str(), m_physicalDevice.c_str()) == 0) {
             covered = e.rect;
@@ -144,7 +147,7 @@ void CursorConfiner::Refresh() {
     // the hook and snaps the cursor back. Drop it unless it fits exactly.
     RECT clip = {};
     bool useClip = false;
-    if (!allowed.empty() && UnionIsSingleRect(allowed)) {
+    if (m_allowClip && !allowed.empty() && UnionIsSingleRect(allowed)) {
         useClip = UnionOfRects(allowed, clip);
     }
 
@@ -182,8 +185,15 @@ void CursorConfiner::Refresh() {
     // Re-seed the approach point; a re-base invalidates the old coordinates.
     POINT cur = {};
     if (::GetCursorPos(&cur)) {
-        if (haveCovered && RectContains(covered, cur)) {
-            cur = NearestOutside(covered, cur);
+        if (haveCovered && !allowed.empty() && RectContains(covered, cur)) {
+            const POINT edge = NearestOutside(covered, cur);
+            if (PointOnAnyRect(allowed, edge)) {
+                cur = edge;
+            } else {
+                const RECT& fallback = allowed.front();
+                cur.x = std::clamp(cur.x, fallback.left, fallback.right - 1);
+                cur.y = std::clamp(cur.y, fallback.top, fallback.bottom - 1);
+            }
             ::SetCursorPos(cur.x, cur.y);
             DS_VERB(L"cursor was inside the covered monitor; moved to (%ld,%ld)",
                     cur.x, cur.y);

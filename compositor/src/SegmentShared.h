@@ -28,6 +28,10 @@ struct SegmentShared {
     UINT frameWidth  = 0;
     UINT frameHeight = 0;
     bool hasFrame    = false;
+    uint32_t frameGeneration = 0;
+
+    // The window thread advances this when capture sessions must reopen.
+    std::atomic<uint32_t> captureGenerationRequested{1};
 
     // Cursor, in the captured output's local pixel space.
     bool                 cursorVisible = false;

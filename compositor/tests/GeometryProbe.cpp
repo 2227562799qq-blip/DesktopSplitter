@@ -326,6 +326,15 @@ void TestSplitTouch() {
     CheckPoint(mapped, P(1079, 1919), L"portrait final target pixel");
     CheckBool(MapSplitTouch(portrait, P(0, 1400), mapped), false, L"direct virtual input is outside source");
 
+    const std::vector<TouchRegion> primaryTouchscreen = {
+        { R(0, 0, 1080, 960), R(1080, 0, 2160, 960) },
+        { R(0, 960, 1080, 1920), R(1080, 960, 2160, 1920) },
+    };
+    CheckBool(MapSplitTouch(primaryTouchscreen, P(540, 480), mapped), true, L"touchscreen primary upper touch");
+    CheckPoint(mapped, P(1620, 480), L"touchscreen primary upper destination");
+    CheckBool(MapSplitTouch(primaryTouchscreen, P(540, 1440), mapped), true, L"touchscreen primary lower touch");
+    CheckPoint(mapped, P(1620, 1440), L"touchscreen primary lower destination");
+
     const std::vector<TouchRegion> landscape = {
         { R(200, -300, 1200, 300), R(-3000, -900, -2200, -450) },
         { R(1300, -300, 2200, 300), R(0, 0, 1920, 1080) },

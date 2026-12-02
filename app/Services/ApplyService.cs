@@ -436,6 +436,13 @@ public static class ApplyService
         }
 
         IReadOnlyList<MonitorInfo> before = DisplayConfig.Enumerate();
+        MonitorInfo? panelBefore = before.FirstOrDefault(m => IsSamePhysicalTarget(m, physical));
+        MonitorInfo? legacyVirtualPrimary = snapshot.WasApplied &&
+                                            SameDevice(snapshot.PhysicalDevice, panelBefore?.DeviceName)
+            ? before.FirstOrDefault(m => m.IsPrimary && m.IsDeskSplitVirtual)
+            : null;
+        bool keepPhysicalPrimary = !request.HidePhysicalDisplay && panelBefore is not null &&
+                                   TouchDisplays.IsTouchDisplay(panelBefore, legacyVirtualPrimary);
 
         // Remember which display was primary BEFORE we touch anything — Revert restores
         // exactly this monitor, which is not necessarily the one being split.
@@ -446,11 +453,9 @@ public static class ApplyService
         // generation every apply).
         IReadOnlyList<MonitorInfo> virtualMonitors = CreateVirtualMonitors(request, log, ct);
 
-        // c. Arrange them contiguously to the right of the physical monitor and promote
-        //    segment 1's virtual monitor to PRIMARY, in one batch. The shell anchors the Start
-        //    menu, Alt-Tab switcher and most centred dialogs to the primary display; leaving
-        //    the physical monitor primary drew them across the whole panel, behind/around
-        //    the compositor's output instead of inside a segment.
+        // c. Arrange them contiguously to the right of the physical monitor. Normally promote
+        //    segment 1 to primary so the Windows shell appears inside a partition. A touch panel
+        //    keeps primary so Windows continues routing its digitizer to the compositor window.
         //    Windows restores the layout it remembers for this set of monitors as they arrive
         //    (typically segment 1 already primary and the physical monitor moved left of it),
         //    so positions are computed from where the physical monitor is NOW.
@@ -463,7 +468,9 @@ public static class ApplyService
         physical = physicalNow;
         IReadOnlyList<DisplayArranger.VirtualPlacement> placements =
             DisplayArranger.ComputePlacements(physicalNow, layout, virtualMonitors, request.Resolutions);
-        string appliedPrimaryDevice = virtualMonitors[0].DeviceName;
+        string appliedPrimaryDevice = keepPhysicalPrimary ? physicalNow.DeviceName : virtualMonitors[0].DeviceName;
+        if (keepPhysicalPrimary)
+            log.Report($"检测到触摸输入，保持 {physicalNow.DisplayLabel} 为主显示器，保留触摸设备关联。");
         DisplayArranger.ApplyLayout(
             DisplayArranger.ComposeLayout(current, placements, VirtualRefreshHz, appliedPrimaryDevice),
             log.Report);
@@ -500,8 +507,8 @@ public static class ApplyService
 
         // e. Optionally hide the physical monitor, then launch the compositor.
         //    Ordering matters: the display must already be specialized when dscomp starts, and
-        //    only a NON-primary display can be specialized — which is exactly why this runs
-        //    after segment 1 was promoted to primary in step c2.
+        //    only a non-primary display can be specialized. A request to hide the display
+        //    uses the virtual primary selection above.
         (Process compositor, string specializedDevice) = LaunchCompositor(request, physical.DeviceName, log, ct);
 
         // f. Remember the settings for next launch / tray "Apply last".

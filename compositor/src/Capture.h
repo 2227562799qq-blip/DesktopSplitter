@@ -27,6 +27,7 @@ private:
     void ThreadMain();
     bool InitDuplication();
     void TeardownDuplication();
+    bool GenerationChanged() const;
     void TryGraphicsCapture();
     bool PublishFrame(ID3D11Texture2D* acquired);
     bool EnsureSharedTexture(UINT width, UINT height);
@@ -49,6 +50,7 @@ private:
     UINT                                           m_stagingH = 0;
     bool                                           m_crossAdapter = false;
     bool                                           m_holdingFrame = false;
+    uint32_t                                       m_captureGeneration = 1;
 
     std::vector<uint8_t> m_shapeBuffer;   // raw pointer shape from DXGI
     std::vector<uint8_t> m_shapeBgra;     // converted BGRA

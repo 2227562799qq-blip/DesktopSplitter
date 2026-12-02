@@ -19,7 +19,7 @@ public:
 
     // 'physicalDevice' is the monitor the compositor covers - the single
     // excluded region. Resolves display state and applies the policy.
-    bool Configure(const std::wstring& physicalDevice);
+    bool Configure(const std::wstring& physicalDevice, bool allowClip);
 
     // Re-resolves monitor rects and re-evaluates the ClipCursor decision.
     // Must be called on WM_DISPLAYCHANGE: making a virtual monitor primary
@@ -43,6 +43,7 @@ public:
 private:
     std::wstring m_physicalDevice;
     bool         m_configured = false;
+    bool         m_allowClip = true;
 };
 
 } // namespace ds

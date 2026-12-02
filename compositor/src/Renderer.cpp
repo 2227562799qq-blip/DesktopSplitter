@@ -358,17 +358,20 @@ std::atomic<long long> g_diagLockTicks{0};      // of which: waiting for m_gpu.m
 std::atomic<long>      g_diagPresentHr{0};      // last Present HRESULT (occlusion shows here)
 }
 
-bool Renderer::WindowReadyToPresent(bool completeFrame) {
+bool Renderer::WindowReadyToPresent(bool completeFrame, uint32_t generation) {
     if (m_selection.kind == PresenterKind::Specialized) return true;
-    if (!completeFrame) return false;
-    if (!m_windowReadyPosted) {
-        m_windowReadyPosted = ::PostMessageW(m_hwnd, kCompositorReadyMessage, 0, 0) != FALSE;
+    if (!completeFrame || generation != m_windowGeneration.load(std::memory_order_acquire)) return false;
+    if (m_windowReadyPosted != generation) {
+        if (!::PostMessageW(m_hwnd, kCompositorReadyMessage, generation, 0)) return false;
+        m_windowReadyPosted = generation;
     }
-    return m_windowReadyPosted && ::IsWindowVisible(m_hwnd);
+    return ::IsWindowVisible(m_hwnd) != FALSE;
 }
 
 bool Renderer::RenderFrame() {
     if (!m_presenter) return false;
+    const uint32_t generation = m_windowGeneration.load(std::memory_order_acquire);
+    if (generation == 0) return false;
     ID3D11RenderTargetView* rtv = m_presenter->BeginFrame();
     if (!rtv) return false;
     const UINT frameW = m_presenter->Width();
@@ -392,7 +395,7 @@ bool Renderer::RenderFrame() {
             m_gpu.ctx->ClearRenderTargetView(rtv, clear);
             m_gpu.ctx->OMSetRenderTargets(0, nullptr, nullptr);
         }
-        if (!WindowReadyToPresent(true)) return false;
+        if (!WindowReadyToPresent(true, generation)) return false;
         const HRESULT thr = m_presenter->EndFrame();
         g_diagPresentHr.store(static_cast<long>(thr), std::memory_order_relaxed);
         if (FAILED(thr)) {
@@ -414,6 +417,7 @@ bool Renderer::RenderFrame() {
         ComPtr<ID3D11ShaderResourceView> srv;
         UINT frameW = 0, frameH = 0;
         uint64_t captureSequence = 0;
+        uint32_t frameGeneration = 0;
         bool hasFrame = false;
         bool cursorVisible = false;
         int  cursorX = 0, cursorY = 0;
@@ -428,6 +432,7 @@ bool Renderer::RenderFrame() {
         Snapshot& snap = snaps[i];
         std::lock_guard<std::mutex> lock(s.mtx);
         snap.captureSequence = s.framesCaptured.load(std::memory_order_relaxed);
+        snap.frameGeneration = s.frameGeneration;
         snap.srv = s.frameSrv;
         snap.frameW = s.frameWidth;
         snap.frameH = s.frameHeight;
@@ -444,7 +449,9 @@ bool Renderer::RenderFrame() {
     }
 
     if (m_selection.kind == PresenterKind::Window &&
-        std::any_of(snaps.begin(), snaps.end(), [](const Snapshot& snap) { return !snap.hasFrame; })) {
+        std::any_of(snaps.begin(), snaps.end(), [generation](const Snapshot& snap) {
+            return !snap.hasFrame || snap.frameGeneration != generation;
+        })) {
         return false;
     }
 
@@ -574,7 +581,7 @@ bool Renderer::RenderFrame() {
     g_diagGpuTicks.fetch_add(gt1.QuadPart - gt0.QuadPart, std::memory_order_relaxed);
 
     const bool allSegmentsDrawn = segCount != 0 && segmentsDrawn == segCount;
-    if (!WindowReadyToPresent(allSegmentsDrawn)) return false;
+    if (!WindowReadyToPresent(allSegmentsDrawn, generation)) return false;
 
     HRESULT hr;
     LARGE_INTEGER pt0, pt1;
@@ -591,7 +598,10 @@ bool Renderer::RenderFrame() {
     }
     if (hr == S_OK && allSegmentsDrawn && m_contentLiveEvent &&
         snaps[0].captureSequence != m_lastSignalledCapture) {
-        if (!m_lastSignalledCapture) DS_LOG(L"first complete presentation on all %zu segments", segCount);
+        if (m_lastPresentedGeneration != generation) {
+            m_lastPresentedGeneration = generation;
+            DS_LOG(L"first complete presentation on all %zu segments for generation %u", segCount, generation);
+        }
         m_lastSignalledCapture = snaps[0].captureSequence;
         ::SetEvent(m_contentLiveEvent);
     }

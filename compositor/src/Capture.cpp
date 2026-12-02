@@ -373,6 +373,7 @@ bool SegmentCapture::PublishFrame(ID3D11Texture2D* acquired) {
     {
         std::lock_guard<std::mutex> lock(m_shared->mtx);
         m_shared->hasFrame = true;
+        m_shared->frameGeneration = m_captureGeneration;
         m_shared->framesCaptured.fetch_add(1, std::memory_order_relaxed);
     }
     return true;
@@ -426,7 +427,7 @@ void SegmentCapture::TryGraphicsCapture() {
         session.StartCapture();
         bool first = true;
         const ULONGLONG deadline = ::GetTickCount64() + kFirstFrameDeadlineMs;
-        while (!closed->load(std::memory_order_acquire) &&
+        while (!GenerationChanged() && !closed->load(std::memory_order_acquire) &&
                ::WaitForSingleObject(m_stopEvent, 8) == WAIT_TIMEOUT) {
             if (first && ::GetTickCount64() >= deadline) {
                 DS_WARN(L"segment %zu: Windows Graphics Capture produced no initial frame", m_index);
@@ -501,6 +502,10 @@ void SegmentCapture::UpdatePointer(const DXGI_OUTDUPL_FRAME_INFO& info) {
     ++m_shared->cursorShapeVersion;
 }
 
+bool SegmentCapture::GenerationChanged() const {
+    return m_shared->captureGenerationRequested.load(std::memory_order_acquire) != m_captureGeneration;
+}
+
 void SegmentCapture::ThreadMain() {
     ::SetThreadDescription(::GetCurrentThread(), L"dscomp-capture");
 
@@ -510,6 +515,19 @@ void SegmentCapture::ThreadMain() {
     ULONGLONG tryGraphicsCaptureAt = ::GetTickCount64() + kFirstFrameDeadlineMs;
     for (;;) {
         if (::WaitForSingleObject(m_stopEvent, 0) == WAIT_OBJECT_0) break;
+
+        if (GenerationChanged()) {
+            TeardownDuplication();
+            m_captureGeneration = m_shared->captureGenerationRequested.load(std::memory_order_acquire);
+            {
+                std::lock_guard<std::mutex> lock(m_shared->mtx);
+                m_shared->hasFrame = false;
+                m_shared->cursorVisible = false;
+            }
+            firstFrame = true;
+            tryGraphicsCaptureAt = ::GetTickCount64() + kFirstFrameDeadlineMs;
+            DS_LOG(L"segment %zu: reopening capture for generation %u", m_index, m_captureGeneration);
+        }
 
         if (firstFrame && SUCCEEDED(apartment) && ::GetTickCount64() >= tryGraphicsCaptureAt) {
             TeardownDuplication();

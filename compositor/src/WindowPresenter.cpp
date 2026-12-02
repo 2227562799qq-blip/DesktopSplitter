@@ -76,15 +76,15 @@ bool WindowPresenter::CreateBackBufferView() {
 }
 
 void WindowPresenter::RequestResize(UINT width, UINT height) {
-    m_pendingResizeW.store(width, std::memory_order_release);
-    m_pendingResizeH.store(height, std::memory_order_release);
+    m_pendingSize.store((static_cast<uint64_t>(width) << 32) | height, std::memory_order_release);
 }
 
 bool WindowPresenter::HandlePendingResize() {
-    const UINT w = m_pendingResizeW.exchange(0, std::memory_order_acq_rel);
-    const UINT h = m_pendingResizeH.exchange(0, std::memory_order_acq_rel);
+    const uint64_t size = m_pendingSize.exchange(0, std::memory_order_acq_rel);
+    const UINT w = static_cast<UINT>(size >> 32);
+    const UINT h = static_cast<UINT>(size);
     if (w == 0 || h == 0) return true;
-    if (w == m_width && h == m_height) return true;
+    // The output may have changed on unlock even at the same resolution.
 
     std::lock_guard<std::mutex> lock(*m_ctxMutex);
     m_ctx->OMSetRenderTargets(0, nullptr, nullptr);

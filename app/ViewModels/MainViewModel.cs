@@ -136,6 +136,9 @@ public sealed class MainViewModel : ObservableObject
         if (settings is null) return;
 
         string activePrimary = settings.AppliedPrimaryDevice;
+        // The compositor still suspends on the secure desktop. A touchscreen
+        // split already keeps the covered panel primary in both states.
+        if (string.Equals(activePrimary, settings.PhysicalDevice, StringComparison.OrdinalIgnoreCase)) return;
         string physicalPrimary = string.IsNullOrEmpty(settings.PreviousPrimaryDevice)
             ? settings.PhysicalDevice
             : settings.PreviousPrimaryDevice;

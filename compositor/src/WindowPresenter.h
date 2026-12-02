@@ -40,8 +40,7 @@ private:
     bool m_tearingSupported = false;
     UINT m_swapChainFlags = 0;
 
-    std::atomic<uint32_t> m_pendingResizeW{ 0 };
-    std::atomic<uint32_t> m_pendingResizeH{ 0 };
+    std::atomic<uint64_t> m_pendingSize{0};
 };
 
 } // namespace ds
