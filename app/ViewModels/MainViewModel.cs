@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Threading;
@@ -34,6 +35,7 @@ public sealed class MainViewModel : ObservableObject
     private bool _suppressSegmentRebuild;
     private IApplyConfirmer? _applyConfirmer;
     private SplitSuspensionWatcher? _suspensionWatcher;
+    private int _confirmedCompositorPid;
 
     /// <summary>Set while the VM itself is writing segment sizes, to stop feedback loops.</summary>
     private bool _editorSuspended;
@@ -883,7 +885,12 @@ public sealed class MainViewModel : ObservableObject
                 ? $"更改已撤销 —— 已恢复 {result.RollbackDescription}。"
                 : $"完成。{result.VirtualMonitors.Count} 台虚拟显示器已启用。");
 
-            if (!result.RolledBack) StartSuspensionWatcher();
+            if (!result.RolledBack)
+            {
+                StartSuspensionWatcher();
+                _confirmedCompositorPid = result.CompositorPid;
+                _ = WatchCompositorExitAsync(result.CompositorPid);
+            }
         }
         catch (ApplyException ex)
         {
@@ -921,6 +928,7 @@ public sealed class MainViewModel : ObservableObject
 
     public async Task RevertAsync()
     {
+        _confirmedCompositorPid = 0;
         IsBusy = true;
         AppendStatus("--- 正在撤销 ---");
 
@@ -968,6 +976,23 @@ public sealed class MainViewModel : ObservableObject
     }
 
     // ------------------------------------------------------------------ status helpers
+
+    private async Task WatchCompositorExitAsync(int pid)
+    {
+        try
+        {
+            using Process compositor = Process.GetProcessById(pid);
+            await compositor.WaitForExitAsync().ConfigureAwait(true);
+            if (compositor.ExitCode == 0) return;
+        }
+        catch (ArgumentException) { /* The process exited before we obtained its handle. */ }
+        catch (InvalidOperationException) { /* The process is no longer accessible. */ }
+        catch (System.ComponentModel.Win32Exception) { return; }
+
+        if (pid != _confirmedCompositorPid) return;
+        AppendStatus("合成器未能恢复分屏画面。分区仍在，可撤销后重新应用。");
+        RefreshCompositorStatus();
+    }
 
     public void RefreshDriverStatus()
     {

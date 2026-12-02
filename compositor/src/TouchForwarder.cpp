@@ -6,11 +6,11 @@
 
 namespace ds {
 
-bool TouchForwarder::Configure(const AppConfig& config, const RECT& physical) {
-    Cancel();
+void TouchForwarder::Configure(const AppConfig& config, const RECT& physical) {
+    CancelAll();
     m_regions.clear();
     m_physical = physical;
-    if (RectIsEmpty(physical)) return false;
+    if (RectIsEmpty(physical)) return;
 
     std::vector<MonitorEntry> monitors;
     EnumerateMonitors(monitors);
@@ -28,25 +28,72 @@ bool TouchForwarder::Configure(const AppConfig& config, const RECT& physical) {
         };
         m_regions.push_back({source, monitor->rect});
     }
-    DS_LOG(L"touch forwarding: %zu mapped segment(s)", m_regions.size());
+    DS_LOG(L"input forwarding: %zu mapped segment(s)", m_regions.size());
 
     // An external USB digitizer can follow the Windows primary monitor if
     // Windows cannot associate it with its HDMI display.
     UINT32 count = 0;
-    if (!::GetPointerDevices(&count, nullptr) || count == 0) return false;
+    if (!::GetPointerDevices(&count, nullptr) || count == 0) return;
     std::vector<POINTER_DEVICE_INFO> devices(count);
-    if (!::GetPointerDevices(&count, devices.data())) return false;
+    if (!::GetPointerDevices(&count, devices.data())) return;
     const HMONITOR covered = ::MonitorFromRect(&physical, MONITOR_DEFAULTTONULL);
-    bool touchOnCoveredDisplay = false;
     for (UINT32 i = 0; i < count; ++i) {
         const auto& device = devices[i];
         if (device.pointerDeviceType != POINTER_DEVICE_TYPE_TOUCH) continue;
         const bool matches = covered && device.monitor == covered;
-        touchOnCoveredDisplay |= matches;
         DS_LOG(L"touch device '%s': Windows monitor association %s",
                device.productString, matches ? L"matches covered display" : L"does not match covered display");
     }
-    return touchOnCoveredDisplay && !m_regions.empty();
+}
+
+bool TouchForwarder::OnMouse(UINT message, const MSLLHOOKSTRUCT& mouse) {
+    // A relative mouse already on the virtual desktop should slide along the
+    // edge instead of jumping to a different point when it crosses onto the panel.
+    if (message == WM_MOUSEMOVE && !(mouse.flags & LLMHF_INJECTED)) return false;
+
+    DWORD flags = 0, release = 0, data = 0;
+    bool down = false;
+    switch (message) {
+    case WM_MOUSEMOVE: break;
+    case WM_LBUTTONDOWN: down = true; flags = MOUSEEVENTF_LEFTDOWN; release = MOUSEEVENTF_LEFTUP; break;
+    case WM_LBUTTONUP: flags = release = MOUSEEVENTF_LEFTUP; break;
+    case WM_RBUTTONDOWN: down = true; flags = MOUSEEVENTF_RIGHTDOWN; release = MOUSEEVENTF_RIGHTUP; break;
+    case WM_RBUTTONUP: flags = release = MOUSEEVENTF_RIGHTUP; break;
+    case WM_MBUTTONDOWN: down = true; flags = MOUSEEVENTF_MIDDLEDOWN; release = MOUSEEVENTF_MIDDLEUP; break;
+    case WM_MBUTTONUP: flags = release = MOUSEEVENTF_MIDDLEUP; break;
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONUP:
+        down = message == WM_XBUTTONDOWN;
+        flags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+        data = HIWORD(mouse.mouseData);
+        if (data != XBUTTON1 && data != XBUTTON2) return false;
+        break;
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+        flags = message == WM_MOUSEWHEEL ? MOUSEEVENTF_WHEEL : MOUSEEVENTF_HWHEEL;
+        data = static_cast<DWORD>(static_cast<SHORT>(HIWORD(mouse.mouseData)));
+        break;
+    default: return false;
+    }
+
+    // Windows receives an up already on a virtual monitor directly. Clear our
+    // bookkeeping for it the same way as for an up we forward ourselves.
+    if (!down) {
+        m_mouseReleaseFlags &= ~release;
+        if (flags == MOUSEEVENTF_XUP) m_mouseXButtons &= ~data;
+    }
+    POINT target = {};
+    if (!MapPoint(mouse.pt, target) || !SendMouse(flags, &target, data)) return false;
+    if (down) {
+        m_mouseReleaseFlags |= release;
+        if (flags == MOUSEEVENTF_XDOWN) m_mouseXButtons |= data;
+    }
+    if (!m_loggedFirstMouse) {
+        DS_LOG(L"mouse forwarding: panel (%ld,%ld) -> desktop (%ld,%ld)",
+               mouse.pt.x, mouse.pt.y, target.x, target.y);
+        m_loggedFirstMouse = true;
+    }
+    return true;
 }
 
 bool TouchForwarder::OnPointer(UINT message, UINT32 id) {
@@ -118,13 +165,26 @@ bool TouchForwarder::MapPoint(POINT input, POINT& target) const {
 void TouchForwarder::Cancel() {
     if (!m_contact) return;
     m_contact = 0;
-    SendMouse(m_buttonUp);
+    if (!SendMouse(m_buttonUp)) m_mouseReleaseFlags |= m_buttonUp;
 }
 
-bool TouchForwarder::SendMouse(DWORD flags, const POINT* target) const {
+void TouchForwarder::CancelAll() {
+    Cancel();
+    // While Winlogon owns input, an up may fail. Configure retries these
+    // releases when the normal desktop becomes available again.
+    if (m_mouseReleaseFlags && SendMouse(m_mouseReleaseFlags)) m_mouseReleaseFlags = 0;
+    if ((m_mouseXButtons & XBUTTON1) && SendMouse(MOUSEEVENTF_XUP, nullptr, XBUTTON1))
+        m_mouseXButtons &= ~static_cast<DWORD>(XBUTTON1);
+    if ((m_mouseXButtons & XBUTTON2) && SendMouse(MOUSEEVENTF_XUP, nullptr, XBUTTON2))
+        m_mouseXButtons &= ~static_cast<DWORD>(XBUTTON2);
+}
+
+bool TouchForwarder::SendMouse(DWORD flags, const POINT* target, DWORD data) const {
     INPUT input = {};
     input.type = INPUT_MOUSE;
     input.mi.dwFlags = flags;
+    input.mi.dwExtraInfo = kForwardedMouseTag;
+    input.mi.mouseData = data;
     if (target) {
         const LONG originX = ::GetSystemMetrics(SM_XVIRTUALSCREEN);
         const LONG originY = ::GetSystemMetrics(SM_YVIRTUALSCREEN);

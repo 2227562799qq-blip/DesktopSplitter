@@ -25,6 +25,7 @@
 #include <memory>
 #include <thread>
 #include <cstdio>
+#include <algorithm>
 
 namespace ds {
 
@@ -37,6 +38,7 @@ constexpr UINT     kTimerPeriodMs = 2000;
 constexpr UINT_PTR kLayoutTimerId = 2;
 constexpr UINT kLayoutSettleMs = 400;
 constexpr UINT kRestorePrimaryWaitMs = 4000;
+constexpr ULONGLONG kRecoveryTimeoutMs = 12000;
 
 struct Options {
     bool         verbose = false;
@@ -84,10 +86,16 @@ struct App {
     SessionWatcher                               session;
     bool                                         specialized = false;
     bool                                         windowReady = false;
+    bool                                         windowShown = false;
+    bool                                         recoveryFailed = false;
+    bool                                         messageLoopStarted = false;
     uint32_t                                     windowGeneration = 1;
     ULONGLONG                                    layoutReadyAt = 0;
     ULONGLONG                                    waitForPrimaryUntil = 0;
+    ULONGLONG                                    recoveryDeadline = 0;
+    ULONGLONG                                    firstPresentationAt = 0;
     std::wstring                                 activePrimaryDevice;
+    std::vector<MonitorEntry>                    activeMonitors;
     WindowRescuer                                rescuer;
 
     HANDLE      stopEvent = nullptr;      // DESKSPLIT_COMPOSITOR_STOP_EVENT
@@ -120,11 +128,28 @@ void ApplyWindowPlacement(App& app) {
 
 void HideForLayoutChange(App& app) {
     app.renderer.SetWindowGeneration(0);
+    for (SegmentShared& segment : app.segments)
+        segment.captureGenerationRequested.store(0, std::memory_order_release);
     ++app.windowGeneration;
     app.windowReady = false;
-    app.touch.Cancel();
+    app.windowShown = false;
+    app.touch.CancelAll();
     app.confiner.Release();
     ::ShowWindow(app.hwnd, SW_HIDE);
+}
+
+bool LayoutChanged(const App& app) {
+    std::vector<MonitorEntry> current;
+    EnumerateMonitors(current);
+    if (current.size() != app.activeMonitors.size()) return true;
+    for (const MonitorEntry& before : app.activeMonitors) {
+        const auto match = std::find_if(current.begin(), current.end(), [&](const MonitorEntry& monitor) {
+            return ::_wcsicmp(before.device.c_str(), monitor.device.c_str()) == 0;
+        });
+        if (match == current.end() || before.primary != match->primary ||
+            !::EqualRect(&before.rect, &match->rect)) return true;
+    }
+    return false;
 }
 
 void ResumeWhenLayoutReady(App& app) {
@@ -141,6 +166,12 @@ void ResumeWhenLayoutReady(App& app) {
             panel = monitor.rect;
     }
     if (RectIsEmpty(panel)) return;
+    for (const SegmentConfig& segment : app.config.segments) {
+        if (std::none_of(monitors.begin(), monitors.end(), [&](const MonitorEntry& monitor) {
+                return !RectIsEmpty(monitor.rect) && !IntersectArea(panel, monitor.rect) &&
+                       ::_wcsicmp(segment.virtualDevice.c_str(), monitor.device.c_str()) == 0;
+            })) return;
+    }
     if (!app.activePrimaryDevice.empty() && ::_wcsicmp(primary.c_str(), app.activePrimaryDevice.c_str()) != 0) {
         if (now < app.waitForPrimaryUntil) return;
         if (app.waitForPrimaryUntil)
@@ -152,8 +183,11 @@ void ResumeWhenLayoutReady(App& app) {
     app.layoutReadyAt = 0;
     app.waitForPrimaryUntil = 0;
     app.activePrimaryDevice = primary;
+    app.activeMonitors = std::move(monitors);
     app.physicalRect = panel;
+    const uint32_t generation = app.windowGeneration;
     ApplyWindowPlacement(app);
+    if (generation != app.windowGeneration) return;
     app.renderer.RequestResize(static_cast<UINT>(panel.right - panel.left),
                                static_cast<UINT>(panel.bottom - panel.top));
     for (SegmentShared& segment : app.segments)
@@ -164,6 +198,7 @@ void ResumeWhenLayoutReady(App& app) {
 
 void ScheduleLayoutRecovery(App& app) {
     HideForLayoutChange(app);
+    if (!app.recoveryDeadline) app.recoveryDeadline = ::GetTickCount64() + kRecoveryTimeoutMs;
     app.layoutReadyAt = ::GetTickCount64() + kLayoutSettleMs;
     if (!::SetTimer(app.hwnd, kLayoutTimerId, kLayoutSettleMs, nullptr)) {
         app.layoutReadyAt = ::GetTickCount64();
@@ -173,21 +208,22 @@ void ScheduleLayoutRecovery(App& app) {
 }
 
 void ShowCompositor(App& app) {
-    app.windowReady = true;
-    const bool touchMapped = app.touch.Configure(app.config, app.physicalRect);
+    app.windowShown = true;
     ::ShowWindow(app.hwnd, SW_SHOWNOACTIVATE);
+}
+
+void EnableCompositorInput(App& app) {
+    app.windowReady = true;
+    app.recoveryDeadline = 0;
+    if (!app.firstPresentationAt) app.firstPresentationAt = ::GetTickCount64();
+    app.touch.Configure(app.config, app.physicalRect);
     if (!app.windowReady) return;
-    if (app.opt.confine) {
-        // The mouse hook still excludes the covered desktop. A touchscreen
-        // must be able to deliver its absolute contact to the panel's window.
-        app.confiner.Configure(app.config.physicalDevice, !touchMapped);
-        app.confiner.InstallHook();
-    }
+    app.confiner.Install(app.config.physicalDevice, app.touch, app.opt.confine);
     if (app.opt.rescue) {
         app.rescuer.Start(app.config.physicalDevice, app.config.segments[0].virtualDevice);
         app.rescuer.OnDisplayChange();
     }
-    DS_LOG(L"compositor shown with fresh frames for generation %u", app.windowGeneration);
+    DS_LOG(L"compositor input restored after presentation of generation %u", app.windowGeneration);
 }
 
 // Hide the compositor so the physical monitor shows whatever Windows is
@@ -201,8 +237,9 @@ void OnSuspendStateChanged(void* context, bool suspended, SuspendReason why) {
         ::KillTimer(app->hwnd, kLayoutTimerId);
         app->layoutReadyAt = 0;
         app->waitForPrimaryUntil = 0;
+        app->recoveryDeadline = 0;
         HideForLayoutChange(*app);
-        DS_LOG(L"suspend: compositor hidden, cursor clip released (%s)",
+        DS_LOG(L"suspend: compositor hidden and input released (%s)",
                SuspendReasonName(why));
     } else {
         app->waitForPrimaryUntil = ::GetTickCount64() + kRestorePrimaryWaitMs;
@@ -236,7 +273,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
 
     case WM_CANCELMODE:
-        if (app) app->touch.Cancel();
+        if (app) app->touch.CancelAll();
         break;
 
     case WM_SETCURSOR:
@@ -252,8 +289,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case kCompositorReadyMessage:
-        if (app && !app->windowReady && !app->session.IsSuspended() && wParam == app->windowGeneration)
+        if (app && !app->windowShown && !app->session.IsSuspended() && wParam == app->windowGeneration)
             ShowCompositor(*app);
+        return 0;
+
+    case kCompositorPresentedMessage:
+        if (app && app->windowShown && !app->windowReady && !app->session.IsSuspended() &&
+            wParam == app->windowGeneration)
+            EnableCompositorInput(*app);
         return 0;
 
     case WM_TIMER:
@@ -265,8 +308,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // Backstop for EVENT_SYSTEM_DESKTOPSWITCH, which is not fully
             // reliable; this catches anything the hook missed.
             app->session.PollInputDesktop();
-            if (app->session.IsSuspended() || !app->windowReady) return 0;
-            if (app->opt.confine) app->confiner.Reapply();
+            if (app->specialized || app->session.IsSuspended()) return 0;
+            const ULONGLONG now = ::GetTickCount64();
+            const ULONGLONG lastPresent = app->renderer.LastWindowPresentAt();
+            if ((app->recoveryDeadline && now >= app->recoveryDeadline) ||
+                (app->windowReady && lastPresent && now >= lastPresent + kRecoveryTimeoutMs)) {
+                DS_WARN(L"compositor did not present after display transition; restarting graphics");
+                app->recoveryFailed = true;
+                HideForLayoutChange(*app);
+                ::DestroyWindow(hwnd);
+                return 0;
+            }
+            if (app->layoutReadyAt) ResumeWhenLayoutReady(*app);
+            else if (LayoutChanged(*app)) ScheduleLayoutRecovery(*app);
+            if (!app->windowReady) return 0;
             ::SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
@@ -278,8 +333,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_DESTROY:
-        if (app) app->touch.Cancel();
-        ::PostQuitMessage(0);
+        if (app) {
+            app->renderer.SetWindowGeneration(0);
+            app->touch.CancelAll();
+            app->confiner.Release();
+        }
+        if (app && app->messageLoopStarted) ::PostQuitMessage(0);
         return 0;
 
     default:
@@ -301,7 +360,7 @@ bool CreateCompositorWindow(App& app, HINSTANCE hinst, bool messageOnly) {
     wc.hCursor = nullptr;
     wc.hbrBackground = static_cast<HBRUSH>(::GetStockObject(BLACK_BRUSH));
     wc.lpszClassName = kWindowClass;
-    if (!::RegisterClassExW(&wc)) {
+    if (!::RegisterClassExW(&wc) && ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         DS_ERR(L"RegisterClassEx failed: %s",
                HrString(HRESULT_FROM_WIN32(::GetLastError())));
         return false;
@@ -357,7 +416,6 @@ HANDLE OpenOrCreateStopEvent() {
 }
 
 void StartStopWatcher(App& app) {
-    app.stopEvent = OpenOrCreateStopEvent();
     if (!app.stopEvent) return;
 
     app.quitWatcher = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -379,7 +437,6 @@ void StopWatcher(App& app) {
     if (app.quitWatcher) ::SetEvent(app.quitWatcher);
     if (app.watcherThread.joinable()) app.watcherThread.join();
     if (app.quitWatcher) { ::CloseHandle(app.quitWatcher); app.quitWatcher = nullptr; }
-    if (app.stopEvent)   { ::CloseHandle(app.stopEvent);   app.stopEvent = nullptr; }
 }
 
 void PrintUsage() {
@@ -427,12 +484,10 @@ void PrintUsage() {
                DESKSPLIT_COMPOSITOR_STOP_EVENT);
 }
 
-int Run(HINSTANCE hinst, const Options& opt) {
-    LogInit(opt.verbose, opt.logPath);
-    DS_LOG(L"dscomp " DS_VERSION_WSTR L" starting (pid %lu)", ::GetCurrentProcessId());
-
+int Run(HINSTANCE hinst, const Options& opt, HANDLE stopEvent, bool& windowPath, bool& ranStably) {
     App app;
     app.opt = opt;
+    app.stopEvent = stopEvent;
     g_app = &app;
 
     if (!LoadConfig(opt.configPath, app.config)) {
@@ -471,6 +526,7 @@ int Run(HINSTANCE hinst, const Options& opt) {
         app.renderer.DecidePresenter(opt.specialized, opt.waitForTarget,
                                      opt.frameDeadline);
     const bool specializedActive = (kind == PresenterKind::Specialized);
+    windowPath = !specializedActive;
 
     // 3. Now create the right kind of window and bind the presenter to it.
     if (!CreateCompositorWindow(app, hinst, specializedActive)) {
@@ -508,19 +564,21 @@ int Run(HINSTANCE hinst, const Options& opt) {
     app.renderer.SetTestPattern(opt.testPattern);
     app.specialized = specializedActive;
     if (!specializedActive) {
-        std::vector<MonitorEntry> monitors;
-        EnumerateMonitors(monitors);
-        for (const MonitorEntry& monitor : monitors) {
+        EnumerateMonitors(app.activeMonitors);
+        for (const MonitorEntry& monitor : app.activeMonitors) {
             if (monitor.primary) app.activePrimaryDevice = monitor.device;
         }
+        app.recoveryDeadline = ::GetTickCount64() + kRecoveryTimeoutMs;
     }
     app.session.Start(app.hwnd, OnSuspendStateChanged, &app);
+    app.session.PollInputDesktop();
 
     ::SetTimer(app.hwnd, kTimerId, kTimerPeriodMs, nullptr);
     StartStopWatcher(app);
     app.renderer.StartThread();
     DS_LOG(L"running");
 
+    app.messageLoopStarted = true;
     MSG msg = {};
     while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
         ::TranslateMessage(&msg);
@@ -534,7 +592,8 @@ int Run(HINSTANCE hinst, const Options& opt) {
     app.renderer.StopThread();
     // Read only after the render thread has joined, so the flag it may set on
     // its very last iteration cannot be missed.
-    const bool fatal = app.renderer.FatalRuntimeError();
+    const bool fatal = app.renderer.FatalRuntimeError() || app.recoveryFailed;
+    ranStably = app.firstPresentationAt && ::GetTickCount64() >= app.firstPresentationAt + 60000;
     for (auto& c : app.captures) c->Stop();
     app.captures.clear();
     app.renderer.Shutdown();
@@ -553,6 +612,46 @@ int Run(HINSTANCE hinst, const Options& opt) {
         DS_LOG(L"dscomp exited");
     }
     return rc;
+}
+
+int RunWithRecovery(HINSTANCE hinst, const Options& options) {
+    LogInit(options.verbose, options.logPath);
+    DS_LOG(L"dscomp " DS_VERSION_WSTR L" starting (pid %lu)", ::GetCurrentProcessId());
+    const HANDLE stopEvent = OpenOrCreateStopEvent();
+    Options opt = options;
+    unsigned restarts = 0;
+    int result = exitcode::kOk;
+    for (;;) {
+        bool windowPath = false;
+        bool ranStably = false;
+        result = Run(hinst, opt, stopEvent, windowPath, ranStably);
+        g_app = nullptr;
+        if (ranStably) restarts = 0;
+        if (stopEvent && ::WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) {
+            result = exitcode::kOk;
+            break;
+        }
+        if (!(result == exitcode::kDisplayLost && windowPath) &&
+            !(restarts && (result == exitcode::kMonitorNotFound || result == exitcode::kRendererFailed ||
+                           result == exitcode::kWindowFailed))) break;
+        if (++restarts > 2) {
+            DS_ERR(L"window recovery exhausted; virtual displays retained");
+            result = exitcode::kDisplayLost;
+            break;
+        }
+        DS_LOG(L"restarting graphics, attempt %u", restarts);
+        if (stopEvent && ::WaitForSingleObject(stopEvent, 500) == WAIT_OBJECT_0) {
+            result = exitcode::kOk;
+            break;
+        }
+        if (!stopEvent) ::Sleep(500);
+        // This was the window path. Do not try to specialize the display while
+        // recovering it. The same process, configuration and stop event stay in use.
+        opt.specialized = false;
+        opt.waitForTarget = 0;
+    }
+    if (stopEvent) ::CloseHandle(stopEvent);
+    return result;
 }
 
 } // namespace
@@ -630,7 +729,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR,
         ::LocalFree(argv);
     }
 
-    const int rc = ds::Run(hInstance, opt);
+    const int rc = ds::RunWithRecovery(hInstance, opt);
     ds::LogClose();
     ::SetConsoleCtrlHandler(ds::ConsoleCtrlHandler, FALSE);
     return rc;

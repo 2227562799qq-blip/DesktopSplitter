@@ -11,7 +11,9 @@ bool WindowPresenter::Initialize(const PresenterInit& init) {
     m_device = init.device;
     m_ctx = init.ctx;
     m_ctxMutex = init.ctxMutex;
-    if (!m_device || !m_ctx || !init.factory || !init.hwnd) {
+    m_factory = init.factory;
+    m_hwnd = init.hwnd;
+    if (!m_device || !m_ctx || !m_factory || !m_hwnd) {
         DS_ERR(L"window presenter: missing initialisation parameters");
         return false;
     }
@@ -26,16 +28,18 @@ bool WindowPresenter::Initialize(const PresenterInit& init) {
 
     RECT rc = {};
     ::GetClientRect(init.hwnd, &rc);
-    m_width = static_cast<UINT>(std::max<LONG>(1, rc.right - rc.left));
-    m_height = static_cast<UINT>(std::max<LONG>(1, rc.bottom - rc.top));
-
     m_swapChainFlags = m_tearingSupported
                            ? static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
                            : 0u;
 
+    return CreateSwapChain(static_cast<UINT>(std::max<LONG>(1, rc.right - rc.left)),
+                           static_cast<UINT>(std::max<LONG>(1, rc.bottom - rc.top)));
+}
+
+bool WindowPresenter::CreateSwapChain(UINT width, UINT height) {
     DXGI_SWAP_CHAIN_DESC1 sc = {};
-    sc.Width = m_width;
-    sc.Height = m_height;
+    sc.Width = width;
+    sc.Height = height;
     sc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     sc.Stereo = FALSE;
     sc.SampleDesc.Count = 1;
@@ -47,17 +51,20 @@ bool WindowPresenter::Initialize(const PresenterInit& init) {
     sc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     sc.Flags = m_swapChainFlags;
 
-    const HRESULT hr = init.factory->CreateSwapChainForHwnd(
-        m_device, init.hwnd, &sc, nullptr, nullptr, &m_swapChain);
+    const HRESULT hr = m_factory->CreateSwapChainForHwnd(
+        m_device, m_hwnd, &sc, nullptr, nullptr, &m_swapChain);
     if (FAILED(hr)) {
         DS_ERR(L"CreateSwapChainForHwnd failed: %s", HrString(hr));
         return false;
     }
-    init.factory->MakeWindowAssociation(
-        init.hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+    m_factory->MakeWindowAssociation(
+        m_hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+    if (!CreateBackBufferView()) return false;
+    m_width = width;
+    m_height = height;
     DS_LOG(L"swapchain %ux%u FLIP_DISCARD B8G8R8A8_UNORM", m_width, m_height);
 
-    return CreateBackBufferView();
+    return true;
 }
 
 bool WindowPresenter::CreateBackBufferView() {
@@ -83,22 +90,32 @@ bool WindowPresenter::HandlePendingResize() {
     const uint64_t size = m_pendingSize.exchange(0, std::memory_order_acq_rel);
     const UINT w = static_cast<UINT>(size >> 32);
     const UINT h = static_cast<UINT>(size);
-    if (w == 0 || h == 0) return true;
-    // The output may have changed on unlock even at the same resolution.
-
-    std::lock_guard<std::mutex> lock(*m_ctxMutex);
-    m_ctx->OMSetRenderTargets(0, nullptr, nullptr);
-    m_rtv.Reset();
-    const HRESULT hr =
-        m_swapChain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, m_swapChainFlags);
-    if (FAILED(hr)) {
-        DS_ERR(L"ResizeBuffers(%ux%u) failed: %s", w, h, HrString(hr));
-        return CreateBackBufferView();
+    if (w != 0 && h != 0) {
+        m_rebuildWidth = w;
+        m_rebuildHeight = h;
+        m_rebuildAttempts = 0;
+        m_retryAt = 0;
     }
-    m_width = w;
-    m_height = h;
-    DS_LOG(L"swapchain resized to %ux%u", w, h);
-    return CreateBackBufferView();
+    if (!m_rebuildWidth) return true;
+    if (::GetTickCount64() < m_retryAt) return false;
+    {
+        std::lock_guard<std::mutex> lock(*m_ctxMutex);
+        // Release the old HWND association before recreating the flip chain.
+        m_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        m_rtv.Reset();
+        m_swapChain.Reset();
+        m_ctx->Flush();
+    }
+    // DXGI may send messages to the window thread. Keep the shared context
+    // unlocked so this call cannot block a capture thread holding it.
+    if (CreateSwapChain(m_rebuildWidth, m_rebuildHeight)) {
+        m_rebuildWidth = 0;
+        DS_LOG(L"window swapchain rebuilt after display transition");
+        return true;
+    }
+    m_failed = FAILED(m_device->GetDeviceRemovedReason()) || ++m_rebuildAttempts >= 3;
+    m_retryAt = ::GetTickCount64() + 300;
+    return false;
 }
 
 ID3D11RenderTargetView* WindowPresenter::BeginFrame() {

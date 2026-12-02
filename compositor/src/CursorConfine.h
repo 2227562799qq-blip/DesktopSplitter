@@ -1,49 +1,28 @@
-// CursorConfine.h - keeps the OS cursor off the covered physical monitor.
-//
-// Exclusion-based, not inclusion-based: the only forbidden area is the covered
-// physical monitor's desktop rect. Every other monitor - virtual or real, in
-// any direction - stays freely reachable. See README.md for the rationale.
 #pragma once
 
 #include "Common.h"
 
 namespace ds {
 
+class TouchForwarder;
+
+// Routes mouse input on the compositor and keeps relative mouse movement on
+// the visible desktops. All state belongs to the window thread.
 class CursorConfiner {
 public:
-    CursorConfiner() = default;
     ~CursorConfiner();
-
-    CursorConfiner(const CursorConfiner&) = delete;
-    CursorConfiner& operator=(const CursorConfiner&) = delete;
-
-    // 'physicalDevice' is the monitor the compositor covers - the single
-    // excluded region. Resolves display state and applies the policy.
-    bool Configure(const std::wstring& physicalDevice, bool allowClip);
-
-    // Re-resolves monitor rects and re-evaluates the ClipCursor decision.
-    // Must be called on WM_DISPLAYCHANGE: making a virtual monitor primary
-    // re-bases virtual-desktop coordinates, so every cached rect moves.
-    void Refresh();
-
-    // Cheap re-assert from the 2 s timer. No-op unless we are in the rare
-    // single-rect ClipCursor mode (other apps can steal the clip).
-    void Reapply();
-
-    // Installs the WH_MOUSE_LL hook. Must be called on a thread that pumps
-    // messages; the hook procedure runs on that thread. Returns false if the
-    // hook could not be installed - the caller carries on unconfined.
-    bool InstallHook();
-
-    bool HookInstalled() const;
-
-    // Unhooks and drops any clip we applied.
+    bool Install(const std::wstring& physicalDevice, TouchForwarder& input, bool confine);
     void Release();
 
 private:
-    std::wstring m_physicalDevice;
-    bool         m_configured = false;
-    bool         m_allowClip = true;
+    static LRESULT CALLBACK MouseHook(int code, WPARAM message, LPARAM data);
+    bool OnMouse(UINT message, const MSLLHOOKSTRUCT& mouse);
+
+    HHOOK m_hook = nullptr;
+    TouchForwarder* m_input = nullptr;
+    RECT m_panel = {};
+    std::vector<RECT> m_allowed;
+    bool m_confine = false;
 };
 
 } // namespace ds

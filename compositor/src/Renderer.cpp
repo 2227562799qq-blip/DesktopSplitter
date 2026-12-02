@@ -368,6 +368,17 @@ bool Renderer::WindowReadyToPresent(bool completeFrame, uint32_t generation) {
     return ::IsWindowVisible(m_hwnd) != FALSE;
 }
 
+void Renderer::MarkWindowPresented(uint32_t generation) {
+    if (m_selection.kind != PresenterKind::Window) return;
+    if (generation != m_windowGeneration.load(std::memory_order_acquire)) return;
+    m_lastWindowPresentAt.store(::GetTickCount64(), std::memory_order_release);
+    if (m_lastPresentedGeneration != generation &&
+        ::PostMessageW(m_hwnd, kCompositorPresentedMessage, generation, 0)) {
+        m_lastPresentedGeneration = generation;
+        DS_LOG(L"first complete window presentation for generation %u", generation);
+    }
+}
+
 bool Renderer::RenderFrame() {
     if (!m_presenter) return false;
     const uint32_t generation = m_windowGeneration.load(std::memory_order_acquire);
@@ -397,6 +408,7 @@ bool Renderer::RenderFrame() {
         }
         if (!WindowReadyToPresent(true, generation)) return false;
         const HRESULT thr = m_presenter->EndFrame();
+        if (thr == S_OK) MarkWindowPresented(generation);
         g_diagPresentHr.store(static_cast<long>(thr), std::memory_order_relaxed);
         if (FAILED(thr)) {
             const HRESULT reason = m_gpu.device->GetDeviceRemovedReason();
@@ -596,9 +608,10 @@ bool Renderer::RenderFrame() {
         DS_LOG(L"present result changed: %s", HrString(hr));
         m_lastPresentResult = hr;
     }
+    if (hr == S_OK && allSegmentsDrawn) MarkWindowPresented(generation);
     if (hr == S_OK && allSegmentsDrawn && m_contentLiveEvent &&
         snaps[0].captureSequence != m_lastSignalledCapture) {
-        if (m_lastPresentedGeneration != generation) {
+        if (m_selection.kind == PresenterKind::Specialized && m_lastPresentedGeneration != generation) {
             m_lastPresentedGeneration = generation;
             DS_LOG(L"first complete presentation on all %zu segments for generation %u", segCount, generation);
         }
@@ -623,8 +636,6 @@ bool Renderer::RenderFrame() {
         m_fatalRuntimeError.store(true, std::memory_order_release);
         m_stop.store(true, std::memory_order_release);
         if (m_hwnd) ::PostMessageW(m_hwnd, WM_CLOSE, 0, 0);
-    } else if (FAILED(hr)) {
-        DS_WARN(L"Present failed: %s", HrString(hr));
     }
     return hr == S_OK;
 }

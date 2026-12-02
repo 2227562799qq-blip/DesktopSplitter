@@ -17,6 +17,7 @@
 namespace ds {
 
 constexpr UINT kCompositorReadyMessage = WM_APP + 2;
+constexpr UINT kCompositorPresentedMessage = WM_APP + 3;
 
 class Renderer {
 public:
@@ -51,6 +52,9 @@ public:
     void RequestResize(UINT width, UINT height);
     void SetWindowGeneration(uint32_t generation) {
         m_windowGeneration.store(generation, std::memory_order_release);
+    }
+    ULONGLONG LastWindowPresentAt() const {
+        return m_lastWindowPresentAt.load(std::memory_order_acquire);
     }
 
     GpuContext* Gpu() { return &m_gpu; }
@@ -90,6 +94,7 @@ private:
     bool RenderFrame();
     bool DrawQuad(ID3D11ShaderResourceView* srv, float px, float py, float pw, float ph);
     bool WindowReadyToPresent(bool completeFrame, uint32_t generation);
+    void MarkWindowPresented(uint32_t generation);
     void ThreadMain();
     void PaceFrame();
 
@@ -131,6 +136,7 @@ private:
     std::atomic<uint32_t> m_windowGeneration{1};
     uint32_t m_windowReadyPosted = 0;
     uint32_t m_lastPresentedGeneration = 0;
+    std::atomic<ULONGLONG> m_lastWindowPresentAt{0};
     HRESULT m_lastPresentResult = S_OK;
 };
 

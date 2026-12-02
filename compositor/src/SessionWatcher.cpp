@@ -151,44 +151,42 @@ void CALLBACK SessionWatcher::DesktopSwitchProc(HWINEVENTHOOK, DWORD, HWND, LONG
 }
 
 void SessionWatcher::PollInputDesktop() {
-    if (m_manualLatch) return;   // a manual suspend outranks anything automatic
-
     std::wstring name;
     const bool secure = InputDesktopIsSecure(name);
-
-    if (secure && !m_suspended) {
+    // Unknown results (for example, during a session switch) do not prove the
+    // secure desktop is gone.
+    if (!name.empty() && secure != m_conditions.secure) {
+        m_conditions.secure = secure;
         DS_LOG(L"session: input desktop is now '%s'", name.c_str());
-        Apply(true, SuspendReason::SecureDesktop);
-    } else if (!secure && m_suspended && m_reason == SuspendReason::SecureDesktop) {
-        DS_LOG(L"session: input desktop is back to '%s'",
-               name.empty() ? L"Default" : name.c_str());
-        Apply(false, SuspendReason::None);
     }
+    Reconcile();
 }
 
 bool SessionWatcher::OnSessionChange(WPARAM wParam) {
     switch (wParam) {
     case WTS_SESSION_LOCK:
-        if (!m_manualLatch) Apply(true, SuspendReason::SessionLock);
-        return true;
+        m_conditions.locked = true;
+        break;
     case WTS_SESSION_UNLOCK:
-        if (!m_manualLatch && m_reason == SuspendReason::SessionLock) {
-            Apply(false, SuspendReason::None);
-        }
-        return true;
+        m_conditions.locked = false;
+        break;
     case WTS_CONSOLE_DISCONNECT:
+        m_conditions.consoleDetached = true;
+        break;
     case WTS_REMOTE_CONNECT:
-        if (!m_manualLatch) Apply(true, SuspendReason::SessionDetached);
-        return true;
+        m_conditions.remoteAttached = true;
+        break;
     case WTS_CONSOLE_CONNECT:
+        m_conditions.consoleDetached = false;
+        break;
     case WTS_REMOTE_DISCONNECT:
-        if (!m_manualLatch && m_reason == SuspendReason::SessionDetached) {
-            Apply(false, SuspendReason::None);
-        }
-        return true;
+        m_conditions.remoteAttached = false;
+        break;
     default:
         return false;
     }
+    PollInputDesktop();
+    return true;
 }
 
 bool SessionWatcher::OnHotkey(WPARAM wParam) {
@@ -198,21 +196,17 @@ bool SessionWatcher::OnHotkey(WPARAM wParam) {
 }
 
 void SessionWatcher::ToggleManual() {
-    if (m_manualLatch) {
-        m_manualLatch = false;
-        DS_LOG(L"session: manual suspend released by the user");
-        Apply(false, SuspendReason::None);
-    } else {
-        m_manualLatch = true;
-        DS_LOG(L"session: manual suspend requested by the user");
-        Apply(true, SuspendReason::Manual);
-    }
+    m_conditions.manual = !m_conditions.manual;
+    DS_LOG(L"session: manual suspend %s", m_conditions.manual ? L"requested" : L"released");
+    PollInputDesktop();
 }
 
-void SessionWatcher::Apply(bool suspended, SuspendReason why) {
-    if (suspended == m_suspended && why == m_reason) return;
-    m_suspended = suspended;
+void SessionWatcher::Reconcile() {
+    const SuspendReason why = m_conditions.Reason();
+    const bool suspended = why != SuspendReason::None;
     m_reason = why;
+    if (suspended == m_suspended) return;
+    m_suspended = suspended;
 
     if (suspended) {
         DS_LOG(L"=== SPLIT SUSPENDED (%s) - hiding the compositor so the physical "

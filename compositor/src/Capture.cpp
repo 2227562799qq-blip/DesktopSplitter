@@ -526,7 +526,12 @@ void SegmentCapture::ThreadMain() {
             }
             firstFrame = true;
             tryGraphicsCaptureAt = ::GetTickCount64() + kFirstFrameDeadlineMs;
-            DS_LOG(L"segment %zu: reopening capture for generation %u", m_index, m_captureGeneration);
+            if (m_captureGeneration != 0)
+                DS_LOG(L"segment %zu: reopening capture for generation %u", m_index, m_captureGeneration);
+        }
+        if (m_captureGeneration == 0) {
+            if (::WaitForSingleObject(m_stopEvent, 50) == WAIT_OBJECT_0) break;
+            continue;
         }
 
         if (firstFrame && SUCCEEDED(apartment) && ::GetTickCount64() >= tryGraphicsCaptureAt) {

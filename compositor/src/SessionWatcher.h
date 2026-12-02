@@ -42,6 +42,21 @@ enum class SuspendReason {
 
 const wchar_t* SuspendReasonName(SuspendReason r);
 
+struct SessionSuspendState {
+    bool secure = false;
+    bool locked = false;
+    bool consoleDetached = false;
+    bool remoteAttached = false;
+    bool manual = false;
+
+    SuspendReason Reason() const {
+        if (manual) return SuspendReason::Manual;
+        if (locked) return SuspendReason::SessionLock;
+        if (consoleDetached || remoteAttached) return SuspendReason::SessionDetached;
+        return secure ? SuspendReason::SecureDesktop : SuspendReason::None;
+    }
+};
+
 class SessionWatcher {
 public:
     // Called on the UI thread whenever the suspended state changes.
@@ -76,7 +91,7 @@ private:
     static void CALLBACK DesktopSwitchProc(HWINEVENTHOOK hook, DWORD event,
                                            HWND hwnd, LONG idObject, LONG idChild,
                                            DWORD thread, DWORD time);
-    void Apply(bool suspended, SuspendReason why);
+    void Reconcile();
     void SignalApp(bool suspended);
 
     HWND          m_hwnd = nullptr;
@@ -88,7 +103,7 @@ private:
 
     bool          m_suspended = false;
     SuspendReason m_reason = SuspendReason::None;
-    bool          m_manualLatch = false;   // manual suspend outranks automatic
+    SessionSuspendState m_conditions;
 
     HANDLE m_suspendEvent = nullptr;   // Global\DeskSplitSuspendRequest
     HANDLE m_resumeEvent = nullptr;    // Global\DeskSplitResumeRequest

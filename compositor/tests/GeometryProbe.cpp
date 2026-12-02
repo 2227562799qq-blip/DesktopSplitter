@@ -7,6 +7,8 @@
 // Exit code 0 = all passed, 1 = at least one failure.
 
 #include "../src/Geometry.h"
+#include "../src/SessionWatcher.h"
+#include "../src/TouchForwarder.h"
 
 #include <cstdio>
 #include <cwchar>
@@ -355,6 +357,36 @@ void TestSplitTouch() {
     };
     CheckBool(landsAt(-1080) == -1080 && landsAt(0) == 0 && landsAt(1079) == 1079,
               true, L"mouse injection addresses the desktop pixel at both edges and at zero");
+
+    CheckBool(MapSplitTouch(primaryTouchscreen, P(540, 959), mapped), true, L"last upper panel row");
+    CheckPoint(mapped, P(1620, 959), L"last upper panel row lands on upper virtual screen");
+    CheckBool(MapSplitTouch(primaryTouchscreen, P(540, 960), mapped), true, L"first lower panel row");
+    CheckPoint(mapped, P(1620, 960), L"first lower panel row lands on lower virtual screen");
+    CheckBool(MapSplitTouch(primaryTouchscreen, P(1620, 960), mapped), false, L"virtual screen input is not remapped");
+    CheckBool(IsPointerCompatibilityMouse(0xff515780u), true, L"do not forward touch's mouse compatibility event");
+    CheckBool(IsPointerCompatibilityMouse(kForwardedMouseTag), false, L"our input tag is distinct from touch");
+}
+
+void TestSessionSuspension() {
+    SessionSuspendState state;
+    state.locked = true;
+    state.secure = true;
+    state.remoteAttached = true;
+    state.remoteAttached = false;
+    CheckBool(state.Reason() == SuspendReason::SessionLock, true, L"remote disconnect does not clear lock");
+    state.locked = false;
+    CheckBool(state.Reason() == SuspendReason::SecureDesktop, true, L"unlock waits for Default desktop");
+    state.secure = false;
+    CheckBool(state.Reason() == SuspendReason::None, true, L"default desktop clears the last suspension condition");
+    state.consoleDetached = true;
+    state.remoteAttached = true;
+    state.consoleDetached = false;
+    CheckBool(state.Reason() == SuspendReason::SessionDetached, true, L"console connect does not clear a remote session");
+    state.manual = true;
+    state.remoteAttached = false;
+    CheckBool(state.Reason() == SuspendReason::Manual, true, L"session changes do not clear manual suspension");
+    state.manual = false;
+    CheckBool(state.Reason() == SuspendReason::None, true, L"manual resume returns to active when all conditions clear");
 }
 
 } // namespace
@@ -365,6 +397,7 @@ int wmain() {
 
     TestRectBasics();
     TestSplitTouch();
+    TestSessionSuspension();
     TestEdgeSlideCardinal();
     TestEdgeSlideCorners();
     TestEdgeSlidePreservesFreeAxis();
