@@ -229,6 +229,8 @@ public static class CompositorLauncher
             UseShellExecute = false,
             CreateNoWindow = true,
         };
+        psi.ArgumentList.Add("--config");
+        psi.ArgumentList.Add(ApplyService.ConfigPath);
         foreach (string argument in arguments) psi.ArgumentList.Add(argument);
         try
         {

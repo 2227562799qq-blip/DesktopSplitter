@@ -5,7 +5,12 @@
 #include "resource.h"
 
 #include <commctrl.h>
+#include <exdisp.h>
 #include <shlobj.h>
+#include <shldisp.h>
+#include <shlguid.h>
+#include <servprov.h>
+#include <wrl/client.h>
 #include <strsafe.h>
 #include <stdio.h>
 #include <process.h>
@@ -24,6 +29,55 @@ namespace
     constexpr int kBaseMargin = 16;
 
     const wchar_t kWindowClass[] = L"DesktopSplitterSetupWizard";
+
+    HRESULT LaunchFromDesktopShell(const wchar_t* AppPath, const wchar_t* InstallDir)
+    {
+        using Microsoft::WRL::ComPtr;
+        ComPtr<IShellWindows> Windows;
+        HRESULT Result = CoCreateInstance(__uuidof(ShellWindows), nullptr,
+                                          CLSCTX_ALL, IID_PPV_ARGS(Windows.GetAddressOf()));
+        if (FAILED(Result)) return Result;
+
+        VARIANT Location = {}, Empty = {};
+        Location.vt = VT_I4;
+        Location.lVal = CSIDL_DESKTOP;
+        long DesktopWindow = 0;
+        ComPtr<IDispatch> Desktop;
+        Result = Windows->FindWindowSW(&Location, &Empty, SWC_DESKTOP, &DesktopWindow,
+                                       SWFO_NEEDDISPATCH, Desktop.GetAddressOf());
+        if (Result != S_OK || !Desktop) return FAILED(Result) ? Result : E_FAIL;
+
+        ComPtr<IServiceProvider> Services;
+        Result = Desktop.As(&Services);
+        if (FAILED(Result)) return Result;
+        ComPtr<IShellBrowser> Browser;
+        Result = Services->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(Browser.GetAddressOf()));
+        if (FAILED(Result)) return Result;
+        ComPtr<IShellView> View;
+        Result = Browser->QueryActiveShellView(View.GetAddressOf());
+        if (FAILED(Result)) return Result;
+        ComPtr<IShellFolderViewDual> Folder;
+        Result = View->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(Folder.GetAddressOf()));
+        if (FAILED(Result)) return Result;
+        ComPtr<IDispatch> Application;
+        Result = Folder->get_Application(Application.GetAddressOf());
+        if (FAILED(Result) || !Application) return FAILED(Result) ? Result : E_FAIL;
+        ComPtr<IShellDispatch2> Shell;
+        Result = Application.As(&Shell);
+        if (FAILED(Result)) return Result;
+
+        BSTR Executable = SysAllocString(AppPath);
+        VARIANT Directory = {}, Show = {};
+        Directory.vt = VT_BSTR;
+        Directory.bstrVal = SysAllocString(InstallDir);
+        Show.vt = VT_I4;
+        Show.lVal = SW_SHOWNORMAL;
+        Result = Executable && Directory.bstrVal
+            ? Shell->ShellExecute(Executable, Empty, Directory, Empty, Show) : E_OUTOFMEMORY;
+        SysFreeString(Executable);
+        VariantClear(&Directory);
+        return Result;
+    }
 
     int Scale(int Value, UINT Dpi) { return MulDiv(Value, static_cast<int>(Dpi), 96); }
 
@@ -789,16 +843,14 @@ namespace DeskSplit
 
         if (Launch)
         {
-            // Launch de-elevated would need the shell; starting it directly is
-            // acceptable here and matches what most installers do.
-            STARTUPINFOW StartupInfo = { sizeof(STARTUPINFOW) };
-            PROCESS_INFORMATION ProcessInfo = {};
-            if (CreateProcessW(AppPath, nullptr, nullptr, nullptr, FALSE, 0, nullptr,
-                               W.Options.InstallDir, &StartupInfo, &ProcessInfo))
-            {
-                CloseHandle(ProcessInfo.hThread);
-                CloseHandle(ProcessInfo.hProcess);
-            }
+            // Explorer knows which user is signed in, even if setup used another
+            // account's administrator credentials.
+            const HRESULT Com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            const HRESULT Launched = SUCCEEDED(Com) ? LaunchFromDesktopShell(AppPath, W.Options.InstallDir) : Com;
+            if (SUCCEEDED(Com)) CoUninitialize();
+            if (FAILED(Launched))
+                MessageBoxW(nullptr, L"安装已完成。请从开始菜单打开 DesktopSplitter。",
+                            L"DesktopSplitter", MB_OK | MB_ICONINFORMATION);
         }
 
         return Result;

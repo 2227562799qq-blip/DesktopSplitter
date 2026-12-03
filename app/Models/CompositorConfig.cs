@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 namespace DesktopSplitter.Models;
 
 /// <summary>
-/// %ProgramData%\DesktopSplitter\config.json — control app -> compositor.
+/// Per-user config.json passed by the control app to the compositor.
 /// Schema is fixed by docs/ARCHITECTURE.md; do not rename members.
 /// </summary>
 public sealed class CompositorConfig

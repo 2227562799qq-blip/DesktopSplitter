@@ -171,10 +171,10 @@ public sealed class MainViewModel : ObservableObject
         {
             if (!SetProperty(ref _startWithWindows, value)) return;
             StartupRegistration.Set(value, _progress);
-            PersistPreferences();
             // Re-read: if the write failed, the checkbox must not lie.
             bool actual = StartupRegistration.IsEnabled();
             if (actual != value) SetProperty(ref _startWithWindows, actual, nameof(StartWithWindows));
+            PersistPreferences();
         }
     }
 
@@ -233,15 +233,52 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        if (!ApplyService.ShouldAutoApplyOnStartup(settings, splitActive)) return;
-        if (!RestoreSettings(settings))
-        {
-            AppendStatus("跳过自动应用：保存的显示器未连接。");
-            return;
-        }
+        // A leftover virtual path alone does not mean a working split survived a restart.
+        if (!ApplyService.ShouldAutoApplyOnStartup(settings, CompositorLauncher.IsRunning())) return;
+        if (!_licenseStatus.CanApply) return;
 
-        AppendStatus("--- 正在重新应用已保存的配置（启动时无需确认）---");
-        await ApplyAsync(promptToConfirm: false).ConfigureAwait(true);
+        long deadline = Environment.TickCount64 + 30_000;
+        while (true)
+        {
+            settings = SettingsStore.Load();
+            if (IsBusy || !ApplyService.ShouldAutoApplyOnStartup(settings, CompositorLauncher.IsRunning()))
+                return;
+
+            if (await Task.Run(IsStartupDriverReady).ConfigureAwait(true))
+            {
+                // Driver probing yields to the UI. Respect a manual action during that wait.
+                settings = SettingsStore.Load();
+                if (IsBusy || !ApplyService.ShouldAutoApplyOnStartup(settings, CompositorLauncher.IsRunning()))
+                    return;
+                LoadMonitors(announce: false);
+                if (RestoreSettings(settings))
+                {
+                    AppendStatus("--- 正在重新应用已保存的配置（启动时无需确认）---");
+                    await ApplyAsync(promptToConfirm: false).ConfigureAwait(true);
+                    return;
+                }
+            }
+
+            if (Environment.TickCount64 >= deadline)
+            {
+                AppendStatus("跳过自动应用：等待驱动或保存的显示器就绪超时。");
+                return;
+            }
+            await Task.Delay(1000).ConfigureAwait(true);
+        }
+    }
+
+    private static bool IsStartupDriverReady()
+    {
+        try
+        {
+            DriverClient.GetStatus();
+            return true;
+        }
+        catch (Exception ex) when (ex is DriverNotFoundException or DriverIoException)
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -255,22 +292,11 @@ public sealed class MainViewModel : ObservableObject
             StopSuspensionWatcher(restorePrimary: false);
 
             if (!HidingStatus.IsSplitActive())
-            {
-                ApplyService.MarkSplitInactive(deliberate: false);
                 return;
-            }
 
             var log = new Progress<string>(_ => { });
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            ApplyService.Revert(log, cts.Token);
-
-            // Exiting is not a deliberate revert: the configuration should come back next launch.
-            AppSettings? settings = SettingsStore.Load();
-            if (settings is not null)
-            {
-                settings.SplitActiveOnExit = true;
-                SettingsStore.Save(settings);
-            }
+            ApplyService.Revert(log, cts.Token, deliberate: false);
         }
         catch
         {
@@ -939,6 +965,7 @@ public sealed class MainViewModel : ObservableObject
         try
         {
             await Task.Run(() => ApplyService.Revert(_progress, CancellationToken.None)).ConfigureAwait(true);
+            LoadPreferences();
         }
         catch (ApplyException ex)
         {
@@ -1064,7 +1091,10 @@ public sealed class MainViewModel : ObservableObject
     {
         if (settings is null) return false;
 
-        MonitorInfo? monitor = Monitors.FirstOrDefault(
+        MonitorInfo? monitor = !string.IsNullOrEmpty(settings.PhysicalMonitorPath)
+            ? Monitors.FirstOrDefault(m => string.Equals(m.MonitorDevicePath, settings.PhysicalMonitorPath,
+                                                        StringComparison.OrdinalIgnoreCase))
+            : Monitors.FirstOrDefault(
                                    m => string.Equals(m.DeviceName, settings.PhysicalDevice, StringComparison.OrdinalIgnoreCase))
                                ?? Monitors.FirstOrDefault(
                                    m => string.Equals(m.FriendlyName, settings.PhysicalFriendlyName, StringComparison.OrdinalIgnoreCase));

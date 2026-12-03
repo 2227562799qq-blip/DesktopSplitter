@@ -216,10 +216,29 @@ if (-not $failAt) {
         if (Test-Path $wufrdT) { throw 'sabotage failed: WUDFRD.inf still present' }
         Write-Host 'SELF-TEST: WUDFRD.inf hidden (simulating the target PC)'
 
+        # Reproduce an upgrade with an existing generation file.
+        $dataDirT = Join-Path $env:ProgramData 'DesktopSplitter'
+        New-Item -ItemType Directory -Path $dataDirT -Force -ErrorAction Stop | Out-Null
+        Set-Content -LiteralPath (Join-Path $dataDirT 'generation.json') -Value '{"generation": 371}' -Encoding utf8 -ErrorAction Stop
         $procT = Start-Process -FilePath (Join-Path $PWD $namedT) -ArgumentList '/quiet' -PassThru
         if (-not $procT.WaitForExit(600000)) { $procT.Kill(); throw 'setup /quiet timed out after 10 minutes' }
         Write-Host "SELF-TEST: setup exit code = $($procT.ExitCode)"
         if ($procT.ExitCode -ne 0) { throw "setup /quiet failed with exit $($procT.ExitCode)" }
+
+        $statePathT = 'HKLM:\SOFTWARE\DesktopSplitterState'
+        if ((Get-ItemPropertyValue -LiteralPath $statePathT -Name DisplayGeneration -ErrorAction Stop) -ne 371) {
+            throw 'setup did not migrate the old display generation'
+        }
+        $stateAclT = Get-Acl -LiteralPath $statePathT -ErrorAction Stop
+        $sidTypeT = [System.Security.Principal.SecurityIdentifier]
+        $interactiveAceT = $stateAclT.GetAccessRules($true, $false, $sidTypeT) | Where-Object {
+            $_.IdentityReference.Value -eq 'S-1-5-4' -and $_.AccessControlType -eq 'Allow'
+        }
+        if (-not $stateAclT.AreAccessRulesProtected -or @($interactiveAceT).Count -ne 1 -or
+            [int]$interactiveAceT.RegistryRights -ne 3) {
+            throw 'setup did not provision query/set rights for the interactive Windows user'
+        }
+        Write-Host 'SELF-TEST: PASSED - migrated generation and granted scoped interactive write access'
 
         if (-not (Test-Path $wufrdT)) { throw 'WUDFRD.inf was NOT restored by the installer' }
         Write-Host 'SELF-TEST: WUDFRD.inf restored by the installer'

@@ -11,6 +11,9 @@ public sealed class AppSettings
     [JsonPropertyName("physicalFriendlyName")]
     public string PhysicalFriendlyName { get; set; } = string.Empty;
 
+    [JsonPropertyName("physicalMonitorPath")]
+    public string PhysicalMonitorPath { get; set; } = string.Empty;
+
     [JsonPropertyName("layout")]
     public LayoutKind Layout { get; set; } = LayoutKind.TwoVertical;
 

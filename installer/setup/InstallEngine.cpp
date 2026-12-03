@@ -10,9 +10,13 @@
 #include "DeskSplitProtocol.h"
 
 #include <cfgmgr32.h>
+#include <shlobj.h>
+#include <sddl.h>
 #include <strsafe.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
+#include <string.h>
 
 namespace
 {
@@ -22,6 +26,94 @@ namespace
     const wchar_t kCatalogFileName[] = L"DesktopSplitterVdd.cat";
 
     using DeskSplit::IStepSink;
+
+    // Previous builds wrote a small UTF-8 JSON object with a single generation number.
+    DWORD ReadLegacyGeneration(DWORD& Generation)
+    {
+        wchar_t ProgramData[MAX_PATH] = {};
+        if (FAILED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, SHGFP_TYPE_CURRENT, ProgramData)))
+            return ERROR_PATH_NOT_FOUND;
+        wchar_t Path[MAX_PATH] = {};
+        if (FAILED(StringCchPrintfW(Path, ARRAYSIZE(Path), L"%s\\DesktopSplitter\\generation.json", ProgramData)))
+            return ERROR_BUFFER_OVERFLOW;
+
+        HANDLE File = CreateFileW(Path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                  FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (File == INVALID_HANDLE_VALUE)
+        {
+            DWORD Error = GetLastError();
+            return Error == ERROR_FILE_NOT_FOUND || Error == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : Error;
+        }
+        FILE_ATTRIBUTE_TAG_INFO Info = {};
+        if (!GetFileInformationByHandleEx(File, FileAttributeTagInfo, &Info, sizeof(Info)) ||
+            (Info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        {
+            CloseHandle(File);
+            return ERROR_INVALID_DATA;
+        }
+        char Text[128] = {};
+        DWORD Bytes = 0;
+        const BOOL Read = ReadFile(File, Text, sizeof(Text) - 1, &Bytes, nullptr);
+        const DWORD Error = Read ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(File);
+        if (!Read) return Error;
+        if (Bytes >= sizeof(Text) - 1) return ERROR_INVALID_DATA;
+
+        const char* Name = strstr(Text, "\"generation\"");
+        const char* Digit = Name ? strchr(Name, ':') : nullptr;
+        if (!Digit) return ERROR_INVALID_DATA;
+        do { ++Digit; } while (isspace(static_cast<unsigned char>(*Digit)));
+        if (*Digit < '0' || *Digit > '9') return ERROR_INVALID_DATA;
+        char* End = nullptr;
+        const unsigned long Value = strtoul(Digit, &End, 10);
+        while (isspace(static_cast<unsigned char>(*End))) ++End;
+        if (*End != '}' || Value > DESKSPLIT_MAX_GENERATION) return ERROR_INVALID_DATA;
+        Generation = static_cast<DWORD>(Value);
+        return ERROR_SUCCESS;
+    }
+
+    DWORD PrepareDisplayGeneration(IStepSink* Sink)
+    {
+        constexpr wchar_t KeyPath[] = L"SOFTWARE\\DesktopSplitterState";
+        constexpr wchar_t ValueName[] = L"DisplayGeneration";
+        // Interactive users get exactly KEY_QUERY_VALUE | KEY_SET_VALUE on this key.
+        PSECURITY_DESCRIPTOR Descriptor = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;0x3;;;IU)", SDDL_REVISION_1, &Descriptor, nullptr))
+            return GetLastError();
+        SECURITY_ATTRIBUTES Security = { sizeof(Security), Descriptor, FALSE };
+        HKEY Key = nullptr;
+        LONG Status = RegCreateKeyExW(HKEY_LOCAL_MACHINE, KeyPath, 0, nullptr, 0,
+                                     KEY_QUERY_VALUE | KEY_SET_VALUE | WRITE_DAC | KEY_WOW64_64KEY,
+                                     &Security, &Key, nullptr);
+        if (Status == ERROR_SUCCESS)
+        {
+            DWORD Generation = 0, Size = sizeof(Generation), Type = 0;
+            Status = RegQueryValueExW(Key, ValueName, nullptr, &Type,
+                                      reinterpret_cast<BYTE*>(&Generation), &Size);
+            if (Status == ERROR_FILE_NOT_FOUND ||
+                (Status == ERROR_SUCCESS && (Type != REG_DWORD || Size != sizeof(Generation) ||
+                                             Generation > DESKSPLIT_MAX_GENERATION)))
+            {
+                Generation = 0;
+                Status = static_cast<LONG>(ReadLegacyGeneration(Generation));
+                if (Status == ERROR_INVALID_DATA)
+                {
+                    Sink->OnDetail(L"旧显示器计数无效，将从初始值开始。");
+                    Status = ERROR_SUCCESS;
+                }
+                if (Status == ERROR_SUCCESS)
+                    Status = RegSetValueExW(Key, ValueName, 0, REG_DWORD,
+                                            reinterpret_cast<const BYTE*>(&Generation), sizeof(Generation));
+            }
+            if (Status == ERROR_SUCCESS)
+                Status = RegSetKeySecurity(Key, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                          Descriptor);
+            RegCloseKey(Key);
+        }
+        LocalFree(Descriptor);
+        return static_cast<DWORD>(Status);
+    }
 
     void Detailf(IStepSink* pSink, _Printf_format_string_ const wchar_t* Format, ...)
     {
@@ -615,6 +707,15 @@ namespace DeskSplit
             }
             Detailf(pSink, L"设备 %s 正在运行。", Info.InstanceId);
             pSink->OnProgress(80);
+
+            Stepf(pSink, L"准备登录后恢复分屏所需的权限");
+            Error = PrepareDisplayGeneration(pSink);
+            if (Error != ERROR_SUCCESS)
+            {
+                ReportWin32(pSink, L"设置显示器世代计数的权限", Error);
+                Result = ExitFileInstallFailed;
+                break;
+            }
 
             // ---- 8. program files ------------------------------------------
             Stepf(pSink, L"将 DesktopSplitter 安装到 %s", pOptions->InstallDir);

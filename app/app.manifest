@@ -5,8 +5,7 @@
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>
       <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
-        <!-- The app itself does not need elevation; only the very first write of
-             %ProgramData%\DesktopSplitter\config.json may require it. -->
+        <!-- Setup provisions the shared counter. The app runs as the signed-in user. -->
         <requestedExecutionLevel level="asInvoker" uiAccess="false" />
       </requestedPrivileges>
     </security>

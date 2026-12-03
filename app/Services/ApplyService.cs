@@ -1,9 +1,11 @@
 using System.Diagnostics;
 using System.IO;
+using System.Security.AccessControl;
 using System.Text.Json;
 using System.Threading;
 using DesktopSplitter.Interop;
 using DesktopSplitter.Models;
+using Microsoft.Win32;
 
 namespace DesktopSplitter.Services;
 
@@ -125,14 +127,17 @@ public static class ApplyService
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
-    /// <summary>%ProgramData%\DesktopSplitter</summary>
+    /// <summary>Runtime compositor configuration for the current user.</summary>
     public static string ConfigDirectory =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "DesktopSplitter");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DesktopSplitter");
 
     public static string ConfigPath => Path.Combine(ConfigDirectory, "config.json");
 
-    /// <summary>Display-generation counter: %ProgramData%\DesktopSplitter\generation.json</summary>
-    public static string GenerationPath => Path.Combine(ConfigDirectory, "generation.json");
+    private const string DisplayStateKey = @"SOFTWARE\DesktopSplitterState";
+    private const string GenerationValue = "DisplayGeneration";
+    private static string LegacyGenerationPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+        "DesktopSplitter", "generation.json");
 
     // ------------------------------------------------------------------ apply
 
@@ -145,8 +150,10 @@ public static class ApplyService
     {
         AppliedSnapshot snapshot;
         ApplyResult applied;
+        AppSettings? settingsBeforeApply;
         lock (DisplayOperationGate)
         {
+            settingsBeforeApply = request.PromptToConfirm && request.Confirmer is not null ? SettingsStore.Load() : null;
             try
             {
                 applied = ApplyCore(request, log, ct, out snapshot);
@@ -221,7 +228,7 @@ public static class ApplyService
 
         CompositorLauncher.ReportStartupLog(log);
         log.Report("更改未确认——正在回滚。");
-        string restored = RollBackTo(snapshot, log, CancellationToken.None, request.SpecializationUi);
+        string restored = RollBackTo(snapshot, settingsBeforeApply, log, CancellationToken.None, request.SpecializationUi);
         return new ApplyResult
         {
             VirtualMonitors = applied.VirtualMonitors,
@@ -246,7 +253,7 @@ public static class ApplyService
 
     /// <summary>
     /// Claims the next display-generation counter for one apply and persists it
-    /// (generation.json next to config.json / license.json). The counter only
+    /// in machine-wide registry state provisioned by the installer. The counter only
     /// ever increases, and it survives reboots: a generation Windows once
     /// recorded as "disconnected" must never be stamped again, or the next
     /// apply restores the same disconnected topology. Generation 0 is the
@@ -254,22 +261,42 @@ public static class ApplyService
     /// </summary>
     internal static uint ClaimNextDisplayGeneration(IProgress<string>? log = null)
     {
-        uint last = ReadDisplayGeneration();
-        uint next = last >= DisplayConfig.DeskSplitMaxGeneration ? 1u : last + 1u;
-        if (next == 1u && last != 0)
+        try
         {
-            log?.Report("显示器世代计数已达上限，已从 1 重新开始（旧身份可能被系统认出）。");
+            using RegistryKey machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using RegistryKey? state = machine.OpenSubKey(DisplayStateKey,
+                RegistryKeyPermissionCheck.ReadWriteSubTree, RegistryRights.QueryValues | RegistryRights.SetValue);
+            // Standalone builds can still run with the driver from an older installer.
+            uint last = state is null ? ReadLegacyDisplayGeneration() :
+                state.GetValue(GenerationValue) is int value && value >= 0 && value <= DisplayConfig.DeskSplitMaxGeneration
+                    ? (uint)value : throw new IOException("安装器未初始化显示器世代计数。");
+            uint next = last >= DisplayConfig.DeskSplitMaxGeneration ? 1u : last + 1u;
+            if (next == 1u && last != 0)
+                log?.Report("显示器世代计数已达上限，已从 1 重新开始（旧身份可能被系统认出）。");
+            if (state is not null)
+            {
+                state.SetValue(GenerationValue, (int)next, RegistryValueKind.DWord);
+                state.Flush();
+            }
+            else
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(LegacyGenerationPath)!);
+                File.WriteAllText(LegacyGenerationPath, JsonSerializer.Serialize(new { generation = next }, JsonOptions));
+            }
+            return next;
         }
-        WriteDisplayGeneration(next);
-        return next;
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            throw new ApplyException($"无法更新显示器世代计数：{ex.Message}。请使用新版安装程序重新安装 DesktopSplitter。", ex);
+        }
     }
 
-    private static uint ReadDisplayGeneration()
+    private static uint ReadLegacyDisplayGeneration()
     {
         try
         {
-            if (!File.Exists(GenerationPath)) return 0;
-            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(GenerationPath));
+            if (!File.Exists(LegacyGenerationPath)) return 0;
+            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(LegacyGenerationPath));
             if (doc.RootElement.TryGetProperty("generation", out JsonElement element) &&
                 element.ValueKind == JsonValueKind.Number &&
                 element.TryGetUInt32(out uint value))
@@ -278,30 +305,9 @@ public static class ApplyService
             }
             return 0;
         }
-        catch
+        catch (JsonException)
         {
             return 0;
-        }
-    }
-
-    private static void WriteDisplayGeneration(uint generation)
-    {
-        try
-        {
-            Directory.CreateDirectory(ConfigDirectory);
-            File.WriteAllText(GenerationPath, JsonSerializer.Serialize(new { generation }, JsonOptions));
-        }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
-        {
-            throw new ApplyException(
-                $"写入 {GenerationPath} 时被拒绝访问。{Environment.NewLine}" +
-                "请以管理员身份运行一次 DesktopSplitter——它会创建 " +
-                $"{ConfigDirectory} 并授予当前用户写入权限；" +
-                "之后运行不再需要提权。", ex);
-        }
-        catch (IOException ex)
-        {
-            throw new ApplyException($"无法写入 {GenerationPath}：{ex.Message}", ex);
         }
     }
 
@@ -478,7 +484,7 @@ public static class ApplyService
         // Use the active source for each target when writing the compositor configuration.
         virtualMonitors = ReadActiveDesktop(virtualMonitors, log, ct).VirtualMonitors;
 
-        // d. Write %ProgramData%\DesktopSplitter\config.json.
+        // d. Write the config for this user's compositor.
         // physRects mirror the editor: track sizes are normalised onto the monitor's real
         // dimensions (last track absorbs the rounding remainder) rather than being an equal
         // subdivision, so a dragged/typed split lands on screen exactly where it was drawn.
@@ -517,6 +523,7 @@ public static class ApplyService
         {
             PhysicalDevice = physical.DeviceName,
             PhysicalFriendlyName = physical.FriendlyName,
+            PhysicalMonitorPath = physical.MonitorDevicePath ?? string.Empty,
             Layout = layout.Kind,
             Segments = request.Resolutions.Select(r => new SegmentSize { Width = r.Width, Height = r.Height }).ToList(),
             PreviousPrimaryDevice = previousPrimaryDevice,
@@ -543,19 +550,16 @@ public static class ApplyService
     }
 
     /// <summary>
-    /// Records that no split is running. <paramref name="deliberate"/> distinguishes a user
-    /// pressing Revert (never auto-apply again) from an automatic teardown at exit.
+    /// An explicit Revert disables both ways to restore a split at startup.
     /// </summary>
-    public static void MarkSplitInactive(bool deliberate)
+    private static void ClearStartupIntent()
     {
         try
         {
             AppSettings? settings = SettingsStore.Load();
             if (settings is null) return;
-            if (!settings.SplitActiveOnExit && !deliberate) return;
-
             settings.SplitActiveOnExit = false;
-            if (deliberate) settings.ApplyOnStartup = false;
+            settings.ApplyOnStartup = false;
             SettingsStore.Save(settings);
         }
         catch
@@ -609,22 +613,23 @@ public static class ApplyService
     /// user in a loop of countdowns).
     /// </summary>
     private static string RollBackTo(
-        AppliedSnapshot snapshot, IProgress<string> log, CancellationToken ct, ISpecializationUi? ui)
+        AppliedSnapshot snapshot, AppSettings? previousSettings, IProgress<string> log,
+        CancellationToken ct, ISpecializationUi? ui)
     {
-        if (!snapshot.WasApplied)
-        {
-            log.Report("此次更改之前没有已应用的分屏——完全还原。");
-            Revert(log, ct, ui);
-            return "无分屏（已完全还原）";
-        }
-
-        MonitorInfo? physical = FindLive(snapshot.PhysicalDevice);
+        MonitorInfo? physical = snapshot.WasApplied ? FindLive(snapshot.PhysicalDevice) : null;
         LayoutDefinition layout = LayoutDefinition.FromKind(snapshot.Layout);
 
         if (physical is null || snapshot.Resolutions.Count != layout.SegmentCount)
         {
-            log.Report("之前的配置已失效——完全还原。");
-            Revert(log, ct, ui);
+            log.Report("正在还原为无分屏状态。");
+            lock (DisplayOperationGate)
+            {
+                RevertCore(log, ct, ui);
+                AppSettings settings = previousSettings ?? new AppSettings();
+                settings.SplitActiveOnExit = false;
+                settings.SpecializedDevice = string.Empty;
+                SettingsStore.Save(settings);
+            }
             return "无分屏（已完全还原）";
         }
 
@@ -644,11 +649,13 @@ public static class ApplyService
 
     // ------------------------------------------------------------------ revert
 
-    public static void Revert(IProgress<string> log, CancellationToken ct, ISpecializationUi? ui = null)
+    public static void Revert(IProgress<string> log, CancellationToken ct, ISpecializationUi? ui = null,
+                              bool deliberate = true)
     {
         lock (DisplayOperationGate)
         {
             RevertCore(log, ct, ui);
+            if (deliberate) ClearStartupIntent();
         }
     }
 
@@ -689,9 +696,6 @@ public static class ApplyService
             if (SafeEnumerate().All(m => !m.IsDeskSplitVirtual)) break;
             ct.WaitHandle.WaitOne(PollInterval);
         }
-
-        // Mark the split as deliberately off, so startup auto-apply does not resurrect it.
-        MarkSplitInactive(deliberate: true);
 
         log.Report("已撤销——虚拟显示器已移除。");
     }
@@ -1491,8 +1495,7 @@ public static class ApplyService
     }
 
     /// <summary>
-    /// Writes config.json to %ProgramData%\DesktopSplitter. There is deliberately no
-    /// fallback location: the compositor's contract is a single fixed path.
+    /// Writes config.json for the current user. The launcher passes its path to dscomp.
     /// </summary>
     public static void WriteCompositorConfig(CompositorConfig config)
     {
@@ -1505,9 +1508,7 @@ public static class ApplyService
         {
             throw new ApplyException(
                 $"写入 {ConfigPath} 时被拒绝访问。{Environment.NewLine}" +
-                "请以管理员身份运行一次 DesktopSplitter——它会创建 " +
-                $"{ConfigDirectory} 并授予当前用户写入权限；" +
-                "之后运行不再需要提权。", ex);
+                "请检查当前 Windows 用户是否可以写入自己的 LocalAppData 文件夹。", ex);
         }
         catch (IOException ex)
         {

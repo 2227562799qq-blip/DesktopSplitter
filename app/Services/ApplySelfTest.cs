@@ -281,8 +281,22 @@ public static class ApplySelfTest
         bool revertPassed = false;
         try
         {
-            ApplyService.Revert(log, CancellationToken.None);
-            revertPassed = DisplayConfig.EnumerateAll().All(m => !m.IsDeskSplitVirtual);
+            AppSettings saved = SettingsStore.Load() ?? new AppSettings
+            {
+                PhysicalDevice = physical.DeviceName,
+                Segments = request.Resolutions.Select(r => new SegmentSize { Width = r.Width, Height = r.Height }).ToList(),
+            };
+            saved.StartWithWindows = true;
+            saved.ApplyOnStartup = true;
+            saved.SplitActiveOnExit = true;
+            SettingsStore.Save(saved);
+
+            ApplyService.Revert(log, CancellationToken.None, deliberate: false);
+            AppSettings? afterShutdown = SettingsStore.Load();
+            bool startupPreferencesKept = afterShutdown is { ApplyOnStartup: true, StartWithWindows: true }
+                && ApplyService.ShouldAutoApplyOnStartup(afterShutdown, splitAlreadyActive: false);
+            log.Report($"APPLY-SELF-TEST: shutdown preserves startup preferences: {(startupPreferencesKept ? "PASS" : "FAIL")}");
+            revertPassed = startupPreferencesKept && DisplayConfig.EnumerateAll().All(m => !m.IsDeskSplitVirtual);
             log.Report(revertPassed
                 ? "APPLY-SELF-TEST: REVERT-PASSED (no virtual monitors remain)"
                 : "APPLY-SELF-TEST: REVERT-FAILED (virtual monitors still listed)");

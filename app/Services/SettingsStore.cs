@@ -22,8 +22,9 @@ public static class SettingsStore
         try
         {
             if (!File.Exists(FilePath)) return null;
-            string json = File.ReadAllText(FilePath);
-            return JsonSerializer.Deserialize<AppSettings>(json, Options);
+            using var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read,
+                                               FileShare.Read | FileShare.Delete);
+            return JsonSerializer.Deserialize<AppSettings>(stream, Options);
         }
         catch
         {
@@ -35,6 +36,19 @@ public static class SettingsStore
     public static void Save(AppSettings settings)
     {
         System.IO.Directory.CreateDirectory(Directory);
-        File.WriteAllText(FilePath, JsonSerializer.Serialize(settings, Options));
+        string temporary = Path.Combine(Directory, $"settings-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write))
+            {
+                JsonSerializer.Serialize(stream, settings, Options);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(temporary, FilePath, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(temporary);
+        }
     }
 }
