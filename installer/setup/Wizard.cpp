@@ -5,6 +5,8 @@
 #include "resource.h"
 
 #include <commctrl.h>
+#include <objbase.h>
+#include <oleauto.h>
 #include <exdisp.h>
 #include <shldisp.h>
 #include <shlobj.h>
@@ -16,6 +18,7 @@
 #include <process.h>
 
 #pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "uuid.lib")
 
 // shellapi's generic ShellExecute macro is unrelated to the COM method.
 #undef ShellExecute
