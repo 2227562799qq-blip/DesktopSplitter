@@ -6,8 +6,8 @@
 
 #include <commctrl.h>
 #include <exdisp.h>
-#include <shlobj.h>
 #include <shldisp.h>
+#include <shlobj.h>
 #include <shlguid.h>
 #include <servprov.h>
 #include <wrl/client.h>
@@ -16,6 +16,9 @@
 #include <process.h>
 
 #pragma comment(lib, "comctl32.lib")
+
+// shellapi's generic ShellExecute macro is unrelated to the COM method.
+#undef ShellExecute
 
 namespace
 {
@@ -56,8 +59,11 @@ namespace
         ComPtr<IShellView> View;
         Result = Browser->QueryActiveShellView(View.GetAddressOf());
         if (FAILED(Result)) return Result;
+        ComPtr<IDispatch> DesktopView;
+        Result = View->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(DesktopView.GetAddressOf()));
+        if (FAILED(Result)) return Result;
         ComPtr<IShellFolderViewDual> Folder;
-        Result = View->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(Folder.GetAddressOf()));
+        Result = DesktopView.As(&Folder);
         if (FAILED(Result)) return Result;
         ComPtr<IDispatch> Application;
         Result = Folder->get_Application(Application.GetAddressOf());
